@@ -51,6 +51,21 @@ services:
       - no-new-privileges:true
     environment:
       - SERVICE_URL_FRONTEND_80
+    healthcheck:
+      # nginx:alpine 只有 busybox wget、沒有 curl
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1/health",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       backend:
         condition: service_healthy
