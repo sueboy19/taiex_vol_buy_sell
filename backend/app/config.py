@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     duckdb_path: str = "/data/taiex.duckdb"
+    margin_repair_20261202_enabled: bool = False
 
     twse_openapi_base: str = "https://openapi.twse.com.tw/v1"
     twse_report_base: str = "https://www.twse.com.tw/rwd/zh"

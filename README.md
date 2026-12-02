@@ -94,6 +94,24 @@ docker compose -f docker-compose.dev.yml up --build
 
 後端回歸測試可在 `backend` 目錄執行 `python -m unittest discover -s tests -v`。
 
+### 融資融券歷史比對與修正
+
+從 `backend` 目錄執行。輸入請使用已關閉且已完成 checkpoint 的 DuckDB 備份。工具會以唯讀方式打開輸入檔，依交易日查證交所報表並產生 JSON。兩個輸出路徑皆須為新檔案。
+
+```sh
+python -m app.margin_repair --database /path/to/backup.duckdb --start 2026-10-16 --end 2026-12-02 --report /path/to/comparison.json
+```
+
+指定日期試寫前，先查看報告中的 `different_fields`。沒有可核對報表或沒有本地記錄的日期會列入報告。指定這些日期試寫會報錯。修正一律寫入新的 DuckDB 副本，只更新六個買進、賣出及餘額欄位。
+
+```sh
+python -m app.margin_repair --database /path/to/backup.duckdb --start 2026-11-30 --end 2026-12-02 --report /path/to/repair-check.json --output-db /path/to/repaired.duckdb --apply-date 2026-11-30 --apply-date 2026-12-01 --apply-date 2026-12-02
+```
+
+`--twse-reference` 可讀取可信的本機 TWSE 快照以重跑測試。格式為以 ISO 日期索引的 JSON 物件，每日包含 `margin_buy`、`margin_sell`、`margin_balance`、`short_buy`、`short_sell` 和 `short_balance` 六個整數欄位。
+
+後端另有一次性啟動修正，固定處理 2026-11-30、2026-12-01、2026-12-02。預設關閉，只有 `MARGIN_REPAIR_20261202_ENABLED=true` 時才會執行。修正前會核對三天的原值，並將原值與目標值寫到資料庫旁的 `margin-repair-2026-12-02.json`。只有六個買進、賣出及餘額欄位會在同一筆交易中更新。欄位不符、原值無法保存或寫入失敗時會取消整筆交易，並可在後端日誌查看原因。三天都已符合目標值時，重新啟動會回報更新 0 筆。核對結果後可將開關恢復為關閉。
+
 ## 專案結構
 
 ```

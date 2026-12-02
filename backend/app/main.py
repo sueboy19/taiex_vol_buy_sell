@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import db, http_util
 from .config import settings
+from .margin_repair_once import AUDIT_FILENAME, run_startup_repair
 from .routes import kline, margin, volume
 from .scheduler import start_scheduler, stop_scheduler
 from .ws.realtime import manager
@@ -23,6 +25,15 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     db.init_db()
     logger.info("DuckDB initialized at %s", settings.duckdb_path)
+    if settings.margin_repair_20261202_enabled:
+        audit_path = Path(settings.duckdb_path).with_name(AUDIT_FILENAME)
+        try:
+            if settings.duckdb_path == ":memory:":
+                raise ValueError("The margin repair requires a persistent DuckDB file.")
+            changed = run_startup_repair(db.get_conn(), audit_path)
+            logger.info("Margin repair 2026-12-02: %d rows updated", changed)
+        except Exception:
+            logger.exception("Margin repair 2026-12-02 aborted")
     start_scheduler()
     try:
         yield

@@ -17,6 +17,7 @@ services:
       # 可在 Coolify 環境變數 UI 設定（選填）
       - FINMIND_TOKEN=${FINMIND_TOKEN:-}
       - WS_MAX_CONNECTIONS=${WS_MAX_CONNECTIONS:-200}
+      - MARGIN_REPAIR_20261202_ENABLED=${MARGIN_REPAIR_20261202_ENABLED:-false}
     volumes:
       - type: volume
         source: db-data
