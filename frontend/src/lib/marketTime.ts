@@ -27,3 +27,15 @@ export function isMarketOpen(now: Date = new Date()): boolean {
   const mins = hour * 60 + minute;
   return mins >= MARKET_OPEN_MIN && mins < MARKET_CLOSE_MIN;
 }
+
+const marketDate = new Intl.DateTimeFormat("en-CA", {
+  timeZone: MARKET_TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function marketDateKey(timestamp: number): string {
+  const parts = marketDate.formatToParts(timestamp);
+  return ["year", "month", "day"].map((type) => parts.find((part) => part.type === type)?.value).join("-");
+}

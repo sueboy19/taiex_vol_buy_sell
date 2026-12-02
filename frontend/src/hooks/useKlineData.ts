@@ -1,45 +1,37 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { fetchKline } from "../api/client";
 import type { DailyBar, MinuteBar, Period } from "../types";
 
 interface State {
+  period: Period;
   bars: (DailyBar | MinuteBar)[];
   loading: boolean;
   error: string | null;
-  reload: () => void;
 }
 
-export function useKlineData(period: Period): State {
-  const [bars, setBars] = useState<(DailyBar | MinuteBar)[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
-  const barsRef = useRef(bars);
-  barsRef.current = bars;
+export const MINUTE_PAGE_DAYS = 3;
+const EMPTY_BARS: State["bars"] = [];
 
-  const reload = useCallback(() => setTick((t) => t + 1), []);
+export function useKlineData(period: Period): State {
+  const [state, setState] = useState<State>({ period, bars: EMPTY_BARS, loading: true, error: null });
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    fetchKline(period)
-      .then((res) => {
-        if (!cancelled) {
-          setBars(res.bars as (DailyBar | MinuteBar)[]);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [period, tick]);
+    const controller = new AbortController();
+    setState({ period, bars: EMPTY_BARS, loading: true, error: null });
 
-  return { bars, loading, error, reload };
+    fetchKline(period, {
+      days: period === "minute" ? MINUTE_PAGE_DAYS : undefined,
+      signal: controller.signal,
+    }).then(({ bars }) => {
+      if (!controller.signal.aborted) setState({ period, bars, loading: false, error: null });
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setState({ period, bars: EMPTY_BARS, loading: false, error: String(error) });
+      }
+    });
+    return () => controller.abort();
+  }, [period]);
+
+  return state.period === period ? state : { period, bars: EMPTY_BARS, loading: true, error: null };
 }

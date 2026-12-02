@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 import duckdb
 
 from .config import settings
+from .market_time import market_timezone
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS daily_kline (
@@ -61,6 +62,12 @@ CREATE TABLE IF NOT EXISTS minute_kline (
     volume BIGINT
 );
 
+CREATE TABLE IF NOT EXISTS minute_volume (
+    ts TIMESTAMP PRIMARY KEY,
+    sample_ts TIMESTAMP NOT NULL,
+    volume BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS intraday_acc (
     ts TIMESTAMP PRIMARY KEY,
     acc_volume BIGINT,
@@ -78,11 +85,7 @@ def init_db() -> None:
         return
     _conn = duckdb.connect(settings.duckdb_path)
     _conn.execute(SCHEMA_SQL)
-    # 既有 DB 缺欄位時補上
-    try:
-        _conn.execute("ALTER TABLE daily_margin ADD COLUMN IF NOT EXISTS margin_value BIGINT")
-    except duckdb.Error:
-        pass
+    _conn.execute("ALTER TABLE daily_margin ADD COLUMN IF NOT EXISTS margin_value BIGINT")
 
 
 def get_conn() -> duckdb.DuckDBPyConnection:
@@ -115,14 +118,15 @@ def fetchone_dict(sql: str, params: list[Any] | None = None) -> dict[str, Any] |
     return rows[0] if rows else None
 
 
-def upsert_daily_kline(rows: list[dict[str, Any]]) -> int:
+def upsert_daily_kline(rows: list[dict[str, Any]], *, replace_existing: bool = True) -> int:
     if not rows:
         return 0
+    action = "REPLACE" if replace_existing else "IGNORE"
     with _lock:
         conn = get_conn()
         conn.executemany(
-            """
-            INSERT OR REPLACE INTO daily_kline (date, open, high, low, close)
+            f"""
+            INSERT OR {action} INTO daily_kline (date, open, high, low, close)
             VALUES (?, ?, ?, ?, ?)
             """,
             [
@@ -139,14 +143,15 @@ def upsert_daily_kline(rows: list[dict[str, Any]]) -> int:
     return len(rows)
 
 
-def upsert_daily_volume(rows: list[dict[str, Any]]) -> int:
+def upsert_daily_volume(rows: list[dict[str, Any]], *, replace_existing: bool = True) -> int:
     if not rows:
         return 0
+    action = "REPLACE" if replace_existing else "IGNORE"
     with _lock:
         conn = get_conn()
         conn.executemany(
-            """
-            INSERT OR REPLACE INTO daily_volume (date, volume, value, transactions)
+            f"""
+            INSERT OR {action} INTO daily_volume (date, volume, value, transactions)
             VALUES (?, ?, ?, ?)
             """,
             [
@@ -162,39 +167,23 @@ def upsert_daily_volume(rows: list[dict[str, Any]]) -> int:
     return len(rows)
 
 
-def upsert_daily_margin(rows: list[dict[str, Any]]) -> int:
+def upsert_daily_margin(rows: list[dict[str, Any]], *, fill_missing: bool = False) -> int:
     if not rows:
         return 0
+    columns = ("margin_balance", "margin_buy", "margin_sell", "short_balance",
+               "short_buy", "short_sell", "margin_value")
+    sources = ("daily_margin", "excluded") if fill_missing else ("excluded", "daily_margin")
+    assignments = ", ".join(
+        f"{col} = COALESCE({sources[0]}.{col}, {sources[1]}.{col})" for col in columns
+    )
     with _lock:
-        conn = get_conn()
-        conn.executemany(
-            """
-            INSERT INTO daily_margin
-                (date, margin_balance, margin_buy, margin_sell,
-                 short_balance, short_buy, short_sell, margin_value)
+        get_conn().executemany(
+            f"""
+            INSERT INTO daily_margin (date, {", ".join(columns)})
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(date) DO UPDATE SET
-                margin_balance = COALESCE(excluded.margin_balance, daily_margin.margin_balance),
-                margin_buy     = COALESCE(excluded.margin_buy, daily_margin.margin_buy),
-                margin_sell    = COALESCE(excluded.margin_sell, daily_margin.margin_sell),
-                short_balance  = COALESCE(excluded.short_balance, daily_margin.short_balance),
-                short_buy      = COALESCE(excluded.short_buy, daily_margin.short_buy),
-                short_sell     = COALESCE(excluded.short_sell, daily_margin.short_sell),
-                margin_value   = COALESCE(excluded.margin_value, daily_margin.margin_value)
+            ON CONFLICT(date) DO UPDATE SET {assignments}
             """,
-            [
-                (
-                    r["date"],
-                    int(r.get("margin_balance") or 0) or None,
-                    int(r.get("margin_buy") or 0) or None,
-                    int(r.get("margin_sell") or 0) or None,
-                    int(r.get("short_balance") or 0) or None,
-                    int(r.get("short_buy") or 0) or None,
-                    int(r.get("short_sell") or 0) or None,
-                    int(r.get("margin_value") or 0) or None,
-                )
-                for r in rows
-            ],
+            [(row["date"], *(row.get(column) for column in columns)) for row in rows],
         )
     return len(rows)
 
@@ -255,63 +244,60 @@ def upsert_daily_pcr(rows: list[dict[str, Any]]) -> int:
     return len(rows)
 
 
-def upsert_minute_kline(rows: list[dict[str, Any]]) -> int:
+def upsert_minute_kline(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Write changed OHLC in one statement. TWSE volume has its own write path."""
     if not rows:
-        return 0
-    with _lock:
-        conn = get_conn()
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO minute_kline (ts, open, high, low, close, volume)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    r["ts"],
-                    float(r["open"]),
-                    float(r["high"]),
-                    float(r["low"]),
-                    float(r["close"]),
-                    int(r.get("volume") or 0),
-                )
-                for r in rows
-            ],
-        )
-    return len(rows)
+        return []
+    return fetchall_dict(
+        """
+        INSERT INTO minute_kline (ts, open, high, low, close, volume)
+        SELECT unnest(?::TIMESTAMP[]), unnest(?::DOUBLE[]), unnest(?::DOUBLE[]),
+               unnest(?::DOUBLE[]), unnest(?::DOUBLE[]), 0
+        ON CONFLICT (ts) DO UPDATE SET
+            open = excluded.open, high = excluded.high, low = excluded.low, close = excluded.close
+        WHERE minute_kline.open IS DISTINCT FROM excluded.open
+           OR minute_kline.high IS DISTINCT FROM excluded.high
+           OR minute_kline.low IS DISTINCT FROM excluded.low
+           OR minute_kline.close IS DISTINCT FROM excluded.close
+        RETURNING ts, open, high, low, close
+        """,
+        [[r[key] for r in rows] for key in ("ts", "open", "high", "low", "close")],
+    )
 
 
-def upsert_intraday_acc(rows: list[dict[str, Any]]) -> int:
+def upsert_minute_volumes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not rows:
-        return 0
-    with _lock:
-        conn = get_conn()
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO intraday_acc (ts, acc_volume, acc_value)
-            VALUES (?, ?, ?)
-            """,
-            [
-                (r["ts"], int(r.get("acc_volume") or 0), int(r.get("acc_value") or 0))
-                for r in rows
-            ],
-        )
-    return len(rows)
+        return []
+    return fetchall_dict(
+        """
+        INSERT INTO minute_volume (ts, sample_ts, volume)
+        SELECT unnest(?::TIMESTAMP[]), unnest(?::TIMESTAMP[]), unnest(?::BIGINT[])
+        ON CONFLICT (ts) DO UPDATE SET sample_ts = excluded.sample_ts, volume = excluded.volume
+        WHERE excluded.sample_ts >= minute_volume.sample_ts
+          AND (excluded.sample_ts <> minute_volume.sample_ts OR excluded.volume <> minute_volume.volume)
+        RETURNING ts, volume
+        """,
+        [[r[key] for r in rows] for key in ("ts", "sample_ts", "volume")],
+    )
+
+
+def market_day_start(day: date) -> datetime:
+    if day == date.min:
+        return datetime.min
+    return datetime.combine(day, time.min, market_timezone).astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def get_merged_daily(start: date | None = None, end: date | None = None) -> list[dict[str, Any]]:
-    # TWSE 的 MI_MARGN 只提供「最新」融資融券（不支援歷史查詢），
-    # 且日線（MI_5MINS_HIST）較融資融券晚一天。為避免副圖全空，
-    # 將最新一筆融資融券套用至尚無資料的日線（COALESCE），隨每日累積會自動呈現真實走勢。
     sql = """
         SELECT k.date, k.open, k.high, k.low, k.close,
                v.volume, v.value, v.transactions,
-               COALESCE(m.margin_balance, lm.margin_balance) AS margin_balance,
-               COALESCE(m.margin_buy, lm.margin_buy) AS margin_buy,
-               COALESCE(m.margin_sell, lm.margin_sell) AS margin_sell,
-               COALESCE(m.short_balance, lm.short_balance) AS short_balance,
-               COALESCE(m.short_buy, lm.short_buy) AS short_buy,
-               COALESCE(m.short_sell, lm.short_sell) AS short_sell,
-               COALESCE(m.margin_value, lmv.margin_value) AS margin_value,
+               m.margin_balance,
+               m.margin_buy,
+               m.margin_sell,
+               m.short_balance,
+               m.short_buy,
+               m.short_sell,
+               m.margin_value,
                f.long_oi, f.short_oi, f.net_oi,
                p.call_vol, p.put_vol, p.pcr_vol, p.call_oi, p.put_oi, p.pcr_oi
         FROM daily_kline k
@@ -319,14 +305,6 @@ def get_merged_daily(start: date | None = None, end: date | None = None) -> list
         LEFT JOIN daily_margin m ON k.date = m.date
         LEFT JOIN daily_foreign_future f ON k.date = f.date
         LEFT JOIN daily_pcr p ON k.date = p.date
-        LEFT JOIN (
-            SELECT margin_balance, margin_buy, margin_sell,
-                   short_balance, short_buy, short_sell
-            FROM daily_margin WHERE margin_balance IS NOT NULL ORDER BY date DESC LIMIT 1
-        ) lm ON TRUE
-        LEFT JOIN (
-            SELECT margin_value FROM daily_margin WHERE margin_value IS NOT NULL ORDER BY date DESC LIMIT 1
-        ) lmv ON TRUE
     """
     params: list[Any] = []
     clauses: list[str] = []
@@ -342,29 +320,96 @@ def get_merged_daily(start: date | None = None, end: date | None = None) -> list
     return fetchall_dict(sql, params)
 
 
-def get_minute_kline(day: date | None = None) -> list[dict[str, Any]]:
-    sql = "SELECT ts, open, high, low, close, volume FROM minute_kline"
-    params: list[Any] = []
+def get_minute_kline(
+    day: date | None = None, start: date | None = None, end: date | None = None,
+    days: int | None = None,
+) -> list[dict[str, Any]]:
     if day is not None:
-        sql += " WHERE CAST(ts AS DATE) = ?"
-        params.append(day)
-    sql += " ORDER BY ts"
-    return fetchall_dict(sql, params)
-
-
-def get_last_intraday_acc() -> dict[str, Any] | None:
-    rows = fetchall_dict(
-        "SELECT ts, acc_volume, acc_value FROM intraday_acc ORDER BY ts DESC LIMIT 1"
+        start = end = day
+    clauses: list[str] = []
+    params: list[Any] = []
+    if start is not None:
+        clauses.append("ts >= ?")
+        params.append(market_day_start(start))
+    if end is not None and end < date.max:
+        clauses.append("ts < ?")
+        params.append(market_day_start(end + timedelta(days=1)))
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    latest_days = ""
+    # Regular Taiwan trading hours and the stored UTC session share their date.
+    if days is not None:
+        latest_days = """
+        , recent_days AS (
+            SELECT DISTINCT CAST(ts AS DATE) AS day
+            FROM matching ORDER BY day DESC LIMIT ?
+        )
+        """
+        params.append(days)
+    day_filter = (
+        "WHERE CAST(ts AS DATE) IN (SELECT day FROM recent_days)"
+        if days is not None else ""
     )
-    return rows[0] if rows else None
-
-
-def get_last_intraday_acc_before(ts: datetime) -> dict[str, Any] | None:
-    rows = fetchall_dict(
-        "SELECT ts, acc_volume, acc_value FROM intraday_acc WHERE ts < ? ORDER BY ts DESC LIMIT 1",
-        [ts],
+    # Keep legacy rows on disk. An exact minute takes precedence over older snapshots.
+    return fetchall_dict(
+        f"""
+        WITH matching AS (
+            SELECT ts, open, high, low, close, volume FROM minute_kline{where}
+        )
+        {latest_days}
+        , bars AS (
+            SELECT date_trunc('minute', ts) AS minute_ts, open, high, low, close, volume
+            FROM matching
+            {day_filter}
+            QUALIFY row_number() OVER (
+                PARTITION BY date_trunc('minute', ts)
+                ORDER BY (ts = date_trunc('minute', ts)) DESC, ts DESC
+            ) = 1
+        )
+        SELECT b.minute_ts AS ts, b.open, b.high, b.low, b.close,
+               COALESCE(v.volume, b.volume, 0) AS volume,
+               (v.ts IS NOT NULL OR COALESCE(b.volume, 0) > 0) AS volume_available
+        FROM bars b LEFT JOIN minute_volume v ON b.minute_ts = v.ts
+        ORDER BY b.minute_ts
+        """,
+        params,
     )
-    return rows[0] if rows else None
+
+
+def get_dates_missing_minute_volume(end: date) -> list[date]:
+    rows = fetchall_dict(
+        """
+        SELECT k.date FROM daily_kline k
+        WHERE k.date BETWEEN ? AND ?
+          AND NOT EXISTS (
+              SELECT 1 FROM minute_volume v
+              WHERE v.ts = timezone('UTC', timezone(?, CAST(k.date AS TIMESTAMP) + INTERVAL '13 hours 30 minutes'))
+          )
+        ORDER BY k.date DESC LIMIT 5
+        """,
+        [end - timedelta(days=14), end, market_timezone.key],
+    )
+    return [row["date"] for row in rows]
+
+
+def get_minute_volumes(timestamps: list[datetime]) -> dict[datetime, int]:
+    rows = fetchall_dict(
+        "SELECT ts, volume FROM minute_volume WHERE ts IN (SELECT unnest(?::TIMESTAMP[]))",
+        [timestamps],
+    )
+    return {row["ts"]: row["volume"] for row in rows}
+
+
+def get_data_freshness() -> dict[str, Any]:
+    return fetchone_dict("""
+        SELECT (SELECT MAX(ts) FROM minute_kline) AS minute_kline,
+               (SELECT MAX(sample_ts) FROM minute_volume) AS minute_volume,
+               (SELECT MAX(date) FROM daily_kline) AS daily_kline,
+               (SELECT MAX(date) FROM daily_volume) AS daily_volume,
+               (SELECT MAX(date) FROM daily_margin WHERE margin_balance IS NOT NULL) AS daily_margin,
+               (SELECT MAX(date) FROM daily_margin WHERE margin_value IS NOT NULL) AS margin_value,
+               (SELECT MAX(date) FROM daily_foreign_future) AS foreign_futures,
+               (SELECT MAX(date) FROM daily_pcr) AS put_call_ratio
+    """) or {}
 
 
 def get_latest_daily_date() -> date | None:

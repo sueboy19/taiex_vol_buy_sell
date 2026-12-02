@@ -5,11 +5,11 @@ from zoneinfo import ZoneInfo
 
 from .config import settings
 
-_tz = ZoneInfo(settings.tz_name)
+market_timezone = ZoneInfo(settings.tz_name)
 
 
 def now_tw() -> datetime:
-    return datetime.now(_tz)
+    return datetime.now(market_timezone)
 
 
 def is_market_open(now: datetime | None = None) -> bool:

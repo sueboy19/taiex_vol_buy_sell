@@ -7,6 +7,7 @@ export interface DailyBar {
   volume: number | null;
   value: number | null;
   transactions: number | null;
+  margin_value: number | null;
   margin_balance: number | null;
   margin_buy: number | null;
   margin_sell: number | null;
@@ -28,6 +29,7 @@ export interface MinuteBar {
   low: number;
   close: number;
   volume: number;
+  volume_available?: boolean;
 }
 
 export interface KlineResponse {
@@ -35,14 +37,18 @@ export interface KlineResponse {
   bars: DailyBar[] | MinuteBar[];
 }
 
-export interface RealtimeMessage {
-  type: "minute" | "volume";
+export interface RealtimeUpdate {
   timestamp: number;
   open?: number;
   high?: number;
   low?: number;
   close?: number;
   volume?: number;
+}
+
+export interface RealtimeMessage extends RealtimeUpdate {
+  type: "minute" | "volume";
+  updates?: RealtimeUpdate[];
 }
 
 export type Period = "day" | "minute";

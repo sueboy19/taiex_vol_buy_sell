@@ -13,7 +13,7 @@ export function setupChartExtensions(): void {
     precision: 1,
     calc: (dataList: Record<string, unknown>[]) =>
       dataList.map((d) => ({
-        marginValue: ((d.margin_value as number) ?? 0) / 1e8,
+        marginValue: typeof d.margin_value === "number" ? d.margin_value / 1e8 : undefined,
       })),
     figures: [{ key: "marginValue", title: "融資(億): ", type: "bar", baseValue: 0 }],
     styles: { bars: [{ noChangeColor: "#ef5350" }] } as never,
@@ -26,7 +26,7 @@ export function setupChartExtensions(): void {
     precision: 0,
     calc: (dataList: Record<string, unknown>[]) =>
       dataList.map((d) => ({
-        shortBalance: (d.short_balance as number) ?? 0,
+        shortBalance: d.short_balance ?? undefined,
       })),
     figures: [{ key: "shortBalance", title: "融券(張): ", type: "bar", baseValue: 0 }],
     styles: { bars: [{ noChangeColor: "#26a69a" }] } as never,

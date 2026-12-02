@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -11,31 +12,43 @@ logger = logging.getLogger(__name__)
 
 class ConnectionManager:
     def __init__(self) -> None:
-        self.active: list[WebSocket] = []
+        self.active: set[WebSocket] = set()
+        self.accepting = 0
+        self.broadcast_lock = asyncio.Lock()
 
-    async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
-        self.active.append(ws)
-        logger.info("WS client connected, total: %d", len(self.active))
+    async def connect(self, ws: WebSocket, limit: int) -> bool:
+        if limit and len(self.active) + self.accepting >= limit:
+            await ws.close(code=1013)
+            return False
+        self.accepting += 1
+        try:
+            await ws.accept()
+            self.active.add(ws)
+        finally:
+            self.accepting -= 1
+        logger.debug("WS clients: %d", len(self.active))
+        return True
 
     def disconnect(self, ws: WebSocket) -> None:
-        if ws in self.active:
-            self.active.remove(ws)
-        logger.info("WS client disconnected, total: %d", len(self.active))
+        self.active.discard(ws)
 
-    def count(self) -> int:
-        return len(self.active)
+    async def _send(self, ws: WebSocket, text: str) -> None:
+        try:
+            await asyncio.wait_for(ws.send_text(text), timeout=2)
+        except Exception:
+            try:
+                await asyncio.wait_for(ws.close(code=1013), timeout=1)
+            except Exception:
+                pass
+            finally:
+                self.disconnect(ws)
 
     async def broadcast(self, data: dict[str, Any]) -> None:
-        text = json.dumps(data, default=str)
-        dead: list[WebSocket] = []
-        for ws in self.active:
-            try:
-                await ws.send_text(text)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect(ws)
+        if not self.active:
+            return
+        text = json.dumps(data, separators=(",", ":"))
+        async with self.broadcast_lock:
+            await asyncio.gather(*(self._send(ws, text) for ws in self.active))
 
 
 manager = ConnectionManager()

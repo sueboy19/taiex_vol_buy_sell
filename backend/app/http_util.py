@@ -11,7 +11,8 @@ from .config import settings
 
 logger = logging.getLogger(__name__)
 
-_lock = asyncio.Lock()
+_locks: dict[str, asyncio.Lock] = {}
+_client: httpx.AsyncClient | None = None
 _last: dict[str, float] = {}
 
 
@@ -41,6 +42,15 @@ async def throttled_post_text(
                           min_interval=min_interval, max_retries=max_retries, timeout=timeout)
 
 
+async def close_client() -> None:
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
+    _locks.clear()
+    _last.clear()
+
+
 async def _request(
     url: str,
     *,
@@ -52,51 +62,39 @@ async def _request(
     max_retries: int = 4,
     timeout: float | None = None,
 ) -> Any:
-    """節流 + 指數退避的請求（GET 取 JSON／POST form 取文字）。
-
-    - 以 host 為單位強制最小請求間隔（預設 settings.http_min_interval_sec）。
-    - 遇 429 / 503 或網路例外時指數退避重試。
-    - 全域鎖序化所有請求，避免併發突破節流。
-    """
+    """Reuse connections and keep retry delays local to the upstream host."""
+    global _client
     host = httpx.URL(url).host
     interval = settings.http_min_interval_sec if min_interval is None else min_interval
     to = settings.http_timeout_sec if timeout is None else timeout
+    if _client is None:
+        _client = httpx.AsyncClient(follow_redirects=True)
 
-    async with _lock:
-        elapsed = time.monotonic() - _last.get(host, 0.0)
-        if elapsed < interval:
-            await asyncio.sleep(interval - elapsed)
-
-        last_exc: Exception | None = None
+    async with _locks.setdefault(host, asyncio.Lock()):
+        reason = "request did not run"
         for attempt in range(max_retries):
+            delay = interval - (time.monotonic() - _last.get(host, 0.0))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            _last[host] = time.monotonic()
             try:
-                async with httpx.AsyncClient(
-                    timeout=to, headers=headers, follow_redirects=True
-                ) as client:
-                    if form is not None:
-                        resp = await client.post(url, data=form)
-                    else:
-                        resp = await client.get(url, params=params)
-                    if resp.status_code in (429, 503):
-                        wait = min(2 ** attempt, 30)
-                        logger.warning(
-                            "throttled_request %s status %s, backoff %.1fs",
-                            host,
-                            resp.status_code,
-                            wait,
-                        )
-                        await asyncio.sleep(wait)
-                        continue
-                    resp.raise_for_status()
-                    _last[host] = time.monotonic()
-                    return resp.json() if as_json else resp.text
-            except httpx.HTTPError as exc:
-                last_exc = exc
+                if form is not None:
+                    response = await _client.post(url, data=form, headers=headers, timeout=to)
+                else:
+                    response = await _client.get(url, params=params, headers=headers, timeout=to)
+            except httpx.RequestError as exc:
+                reason = type(exc).__name__
+            else:
+                if response.is_success:
+                    return response.json() if as_json else response.text
+                reason = f"HTTP {response.status_code}"
+                if response.status_code != 429 and response.status_code < 500:
+                    break
+
+            if attempt + 1 < max_retries:
                 wait = min(2 ** attempt, 30)
-                logger.warning("throttled_request %s error %s, retry in %.1fs", host, exc, wait)
+                logger.warning("upstream %s: %s, retry in %.1fs", host, reason, wait)
                 await asyncio.sleep(wait)
 
-        _last[host] = time.monotonic()
-        if last_exc is not None:
-            raise last_exc
-        return None
+    # Avoid logging full request URLs, which can contain upstream API credentials.
+    raise RuntimeError(f"upstream {host}: {reason}")

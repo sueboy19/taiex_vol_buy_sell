@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel
@@ -40,6 +40,7 @@ class MinuteBar(BaseModel):
     low: float
     close: float
     volume: int = 0
+    volume_available: bool
 
 
 class MarginData(BaseModel):
@@ -63,8 +64,9 @@ class RealtimeTick(BaseModel):
 
 def to_ms(dt: datetime | date) -> int:
     if isinstance(dt, datetime):
-        return int(dt.timestamp() * 1000)
-    return int(datetime(dt.year, dt.month, dt.day).timestamp() * 1000)
+        return int((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp() * 1000)
+    # Keep the established API representation of daily keys at midnight UTC.
+    return int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
 
 
 def dict_to_daily_bar(row: dict[str, Any]) -> DailyBar:
@@ -106,4 +108,5 @@ def dict_to_minute_bar(row: dict[str, Any]) -> MinuteBar:
         low=row["low"],
         close=row["close"],
         volume=row.get("volume") or 0,
+        volume_available=row["volume_available"],
     )

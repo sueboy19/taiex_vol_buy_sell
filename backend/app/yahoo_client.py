@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timezone
+from datetime import datetime, time, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -37,7 +37,7 @@ async def fetch_daily_kline_yahoo(range: str = "5y") -> list[dict[str, Any]]:
         logger.exception("fetch_daily_kline_yahoo failed")
         return []
 
-    result = payload.get("chart", {}).get("result")
+    result = payload.get("chart", {}).get("result") if isinstance(payload, dict) else None
     if not result:
         return []
     root = result[0]
@@ -74,7 +74,7 @@ async def fetch_intraday_minute_kline(range: str = "1d") -> list[dict[str, Any]]
 
     URL: /v8/finance/chart/^TWII?interval=1m&range=<range>
     預設 range=1d（當日盤中每分鐘）；收盤後可用 "5d" 補抓近日分鐘線。
-    回傳 list of {ts, open, high, low, close}（volume 恆為 0，指數無量）
+    回傳 list of {ts, open, high, low, close}（指數無量，以 UTC 整分鐘為鍵）
     """
     url = f"{settings.yahoo_chart_base}/v8/finance/chart/{settings.yahoo_index_symbol}"
     params = {"interval": "1m", "range": range}
@@ -84,7 +84,7 @@ async def fetch_intraday_minute_kline(range: str = "1d") -> list[dict[str, Any]]
         logger.exception("fetch_intraday_minute_kline failed")
         return []
 
-    result = payload.get("chart", {}).get("result")
+    result = payload.get("chart", {}).get("result") if isinstance(payload, dict) else None
     if not result:
         return []
     root = result[0]
@@ -95,24 +95,28 @@ async def fetch_intraday_minute_kline(range: str = "1d") -> list[dict[str, Any]]
     lows = quotes.get("low", [])
     closes = quotes.get("close", [])
 
-    bars: list[dict[str, Any]] = []
-    for i, ts_epoch in enumerate(timestamps):
+    candles: dict[datetime, dict[str, Any]] = {}
+    for i, ts_epoch in sorted(enumerate(timestamps), key=lambda item: item[1]):
         o = opens[i] if i < len(opens) else None
         h = highs[i] if i < len(highs) else None
-        l = lows[i] if i < len(lows) else None
+        low = lows[i] if i < len(lows) else None
         c = closes[i] if i < len(closes) else None
-        if o is None or h is None or l is None or c is None:
+        if o is None or h is None or low is None or c is None:
             continue
-        bars.append(
-            {
-                "ts": datetime.fromtimestamp(ts_epoch, tz=timezone.utc),
-                "open": float(o),
-                "high": float(h),
-                "low": float(l),
-                "close": float(c),
-            }
-        )
-    return bars
+        sample = datetime.fromtimestamp(ts_epoch, tz=timezone.utc)
+        local = sample.astimezone(_tz)
+        if not time(9) <= local.time() <= time(13, 30):
+            continue
+        minute = sample.replace(second=0, microsecond=0, tzinfo=None)
+        bar = candles.get(minute)
+        if bar is None:
+            candles[minute] = {"ts": minute, "open": float(o), "high": float(h),
+                               "low": float(low), "close": float(c)}
+        else:
+            bar["high"] = max(bar["high"], float(h))
+            bar["low"] = min(bar["low"], float(low))
+            bar["close"] = float(c)
+    return list(candles.values())
 
 
 async def fetch_realtime_quote() -> dict[str, Any] | None:

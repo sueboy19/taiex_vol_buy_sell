@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api", tags=["volume"])
 
 
 @router.get("/volume")
-async def get_volume(
+def get_volume(
     start: date | None = Query(None),
     end: date | None = Query(None),
 ):

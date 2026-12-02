@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import db
+from . import db, http_util
 from .config import settings
 from .routes import kline, margin, volume
 from .scheduler import start_scheduler, stop_scheduler
@@ -15,6 +15,7 @@ from .ws.realtime import manager
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
 logging.getLogger("apscheduler.scheduler").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -23,8 +24,11 @@ async def lifespan(app: FastAPI):
     db.init_db()
     logger.info("DuckDB initialized at %s", settings.duckdb_path)
     start_scheduler()
-    yield
-    stop_scheduler()
+    try:
+        yield
+    finally:
+        stop_scheduler()
+        await http_util.close_client()
 
 
 app = FastAPI(title="TAIEX Chart API", version="1.0.0", lifespan=lifespan)
@@ -76,14 +80,11 @@ async def health():
 
 @app.websocket("/ws/realtime")
 async def ws_realtime(ws: WebSocket):
-    # 連線數上限與 Origin 白名單（防跨站 WebSocket 劫持與資源耗盡）
-    if settings.ws_max_connections and manager.count() >= settings.ws_max_connections:
-        await ws.close(code=1013)  # Try Again Later
-        return
     if not origin_allowed(ws.headers.get("origin"), ws.headers.get("host")):
-        await ws.close(code=1008)  # Policy Violation
+        await ws.close(code=1008)
         return
-    await manager.connect(ws)
+    if not await manager.connect(ws, settings.ws_max_connections):
+        return
     try:
         while True:
             await ws.receive_text()

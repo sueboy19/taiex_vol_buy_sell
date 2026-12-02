@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, time, timedelta
 from zoneinfo import ZoneInfo
@@ -35,94 +36,97 @@ def _parse_times(spec: str) -> list[time]:
 
 
 async def job_intraday_index() -> None:
-    """盤中：每 N 秒從 Yahoo 取得分鐘K指數，寫入 DB 並推播。"""
+    today = now_tw().date()
     bars = await yahoo_client.fetch_intraday_minute_kline()
-    if not bars:
+    start = db.market_day_start(today)
+    bars = [bar for bar in bars if start <= bar["ts"] < start + timedelta(days=1)]
+    changed = await asyncio.to_thread(db.upsert_minute_kline, bars)
+    if not changed:
         return
-    db.upsert_minute_kline(bars)
-    latest = bars[-1]
-    ts_minute = latest["ts"].replace(second=0, microsecond=0)
-    vol_row = db.fetchone_dict(
-        "SELECT volume FROM minute_kline WHERE ts = ?", [ts_minute]
-    )
-    volume = int((vol_row or {}).get("volume") or 0)
-    await manager.broadcast(
-        {
-            "type": "minute",
-            "timestamp": to_ms(latest["ts"]),
-            "open": latest["open"],
-            "high": latest["high"],
-            "low": latest["low"],
-            "close": latest["close"],
-            "volume": volume,
-        }
-    )
+    volumes = await asyncio.to_thread(db.get_minute_volumes, [bar["ts"] for bar in changed])
+    updates = [
+        {"timestamp": to_ms(bar["ts"]), "open": bar["open"], "high": bar["high"],
+         "low": bar["low"], "close": bar["close"],
+         **({"volume": volumes[bar["ts"]]} if bar["ts"] in volumes else {})}
+        for bar in sorted(changed, key=lambda row: row["ts"])
+    ]
+    latest = updates[-1]
+    await manager.broadcast({"type": "minute", **latest, "updates": updates})
+
+
+async def store_intraday_volume(day: date, *, publish: bool = False) -> None:
+    samples = await twse_client.fetch_intraday_5min(day)
+    session_start = db.market_day_start(day) + timedelta(hours=9)
+    rows = aggregator.compute_minute_volumes(samples, session_start)
+    changed = await asyncio.to_thread(db.upsert_minute_volumes, rows)
+    if publish and changed:
+        updates = [
+            {"timestamp": to_ms(row["ts"]), "volume": row["volume"]}
+            for row in sorted(changed, key=lambda row: row["ts"])
+        ]
+        await manager.broadcast({"type": "volume", **updates[-1], "updates": updates})
 
 
 async def job_intraday_volume() -> None:
-    """盤中：每 N 秒從 TWSE MI_5MINS 取累計量，計算差值更新分鐘量。"""
-    latest = await twse_client.fetch_intraday_5min()
-    if latest is None:
-        return
-    updates = aggregator.compute_minute_volumes(latest)
-    if updates:
-        db.upsert_minute_kline(updates)
-        u = updates[0]
-        await manager.broadcast(
-            {
-                "type": "volume",
-                "timestamp": to_ms(u["ts"]),
-                "volume": int(u["volume"]),
-            }
-        )
+    await store_intraday_volume(now_tw().date(), publish=True)
 
 
-async def job_daily_fetch() -> None:
-    """收盤後：抓取日線、成交量、融資融券。"""
+async def _daily_prices(today: date) -> list:
+    official = await twse_client.fetch_daily_kline(today)
+    if any(bar["date"] == today for bar in official):
+        return official
+    current = await asyncio.to_thread(db.get_latest_daily_date)
+    if current is not None and current >= today:
+        return official
+    yahoo = await yahoo_client.fetch_daily_kline_yahoo("5d")
+    return official + [bar for bar in yahoo if bar["date"] == today]
+
+
+async def _daily_future(today: date) -> list:
+    item = await taifex_client.fetch_foreign_future_oi(today)
+    return [item] if item else []
+
+
+async def _daily_pcr(today: date) -> list:
+    return await taifex_client.fetch_put_call_ratio(today - timedelta(days=6), today)
+
+
+async def _store_daily_source(name, fetch, write, today: date) -> None:
+    try:
+        rows = await fetch(today)
+        if not rows:
+            logger.warning("%s returned no data for %s", name, today)
+            return
+        await asyncio.to_thread(write, rows)
+        latest = max(row["date"] for row in rows)
+        logger.info("%s: %d rows, latest date %s (requested %s)", name, len(rows), latest, today)
+    except Exception:
+        logger.exception("%s failed for %s", name, today)
+
+
+async def job_daily_fetch(*, finalize_volume: bool = False) -> None:
+    """Run independent data sources even if one of them fails."""
     if not is_trading_day():
         return
-    today = date.today()
-
-    kline = await twse_client.fetch_daily_kline(today)
-    if kline:
-        db.upsert_daily_kline(kline)
-        logger.info("daily_kline upserted: %d rows", len(kline))
-
-    # TWSE 的 MI_5MINS_HIST 當日日線常滯後（盤後批次、甚至次日才公布）。
-    # 若今日那根仍缺，用 Yahoo（收盤後即有當日 OHLC）補上，讓當日圖表看得到。
-    if db.get_latest_daily_date() is None or db.get_latest_daily_date() < today:
-        bars = await yahoo_client.fetch_daily_kline_yahoo("5d")
-        today_bar = next((b for b in bars if b["date"] == today), None)
-        if today_bar:
-            db.upsert_daily_kline([today_bar])
-            logger.info(
-                "daily_kline (Yahoo fallback) filled for %s close=%s",
-                today,
-                today_bar["close"],
-            )
-
-    vol = await twse_client.fetch_daily_volume(today)
-    if vol:
-        db.upsert_daily_volume(vol)
-        logger.info("daily_volume upserted: %d rows", len(vol))
-
-    margin = await twse_client.fetch_daily_margin(today)
-    if margin:
-        db.upsert_daily_margin(margin)
-        logger.info("daily_margin upserted: %d rows", len(margin))
-
-    ff = await taifex_client.fetch_foreign_future_oi(today)
-    if ff:
-        db.upsert_daily_foreign_future([ff])
-        logger.info("daily_foreign_future upserted: %s", ff.get("date"))
-
-    # 買賣權 Put/Call 比：抓近 7 日（冪等 upsert，可自動補齊前幾日漏抓）
-    pcr = await taifex_client.fetch_put_call_ratio(
-        today - timedelta(days=6), today
+    today = now_tw().date()
+    sources = (
+        ("daily K-line", _daily_prices, db.upsert_daily_kline),
+        ("daily volume", twse_client.fetch_daily_volume, db.upsert_daily_volume),
+        ("daily margin", twse_client.fetch_daily_margin, db.upsert_daily_margin),
+        ("foreign futures", _daily_future, db.upsert_daily_foreign_future),
+        ("put/call ratio", _daily_pcr, db.upsert_daily_pcr),
     )
-    if pcr:
-        db.upsert_daily_pcr(pcr)
-        logger.info("daily_pcr upserted: %d rows", len(pcr))
+    jobs = [_store_daily_source(name, fetch, write, today) for name, fetch, write in sources]
+    if finalize_volume:
+        jobs.append(_run_backfill(store_intraday_volume, today, publish=True))
+    await asyncio.gather(*jobs)
+
+
+async def _run_backfill(job, *args, **kwargs) -> None:
+    try:
+        await job(*args, **kwargs)
+    except Exception:
+        logger.exception("%s failed", job.__name__)
 
 
 async def backfill_foreign_future_taifex() -> None:
@@ -130,7 +134,8 @@ async def backfill_foreign_future_taifex() -> None:
 
     守衛：若與日線相比無缺漏，直接跳過。
     """
-    rows = db.fetchall_dict(
+    rows = await asyncio.to_thread(
+        db.fetchall_dict,
         """
         SELECT k.date
         FROM daily_kline k
@@ -149,7 +154,7 @@ async def backfill_foreign_future_taifex() -> None:
         d = r["date"]
         ff = await taifex_client.fetch_foreign_future_oi(d)
         if ff:
-            db.upsert_daily_foreign_future([ff])
+            await asyncio.to_thread(db.upsert_daily_foreign_future, [ff])
             total += 1
     logger.info("TAIFEX foreign future backfilled: %d rows", total)
 
@@ -159,7 +164,7 @@ async def backfill_pcr_taifex() -> None:
 
     守衛：若與日線相比無缺漏，直接跳過；區間超過 30 日時自動分段（期交所限制）。
     """
-    missing = db.get_missing_pcr_dates(limit=settings.pcr_backfill_days)
+    missing = await asyncio.to_thread(db.get_missing_pcr_dates, limit=settings.pcr_backfill_days)
     if not missing:
         logger.info("pcr history already complete, skip TAIFEX")
         return
@@ -178,7 +183,7 @@ async def backfill_pcr_taifex() -> None:
         if has_gap:
             rows = await taifex_client.fetch_put_call_ratio(cur, seg_end)
             if rows:
-                db.upsert_daily_pcr(rows)
+                await asyncio.to_thread(db.upsert_daily_pcr, rows)
                 total += len(rows)
         cur = seg_end + timedelta(days=1)
     logger.info(
@@ -230,32 +235,42 @@ def job_market_close() -> None:
     _remove_intraday_jobs()
 
 
+_backfill_lock = asyncio.Lock()
+
+
 async def job_backfill_check() -> None:
-    """啟動後檢查：若在盤中加入即時 jobs；若已收盤且資料缺漏則補抓。"""
+    """Keep one backfill active and isolate failures between data sources."""
     if is_market_open():
         _add_intraday_jobs()
-    if is_after_close() and is_trading_day():
-        last = db.get_latest_daily_date()
-        today = date.today()
-        if last is None or last < today:
-            logger.info("backfill detected gap, fetching daily data...")
-            await job_daily_fetch()
-    await backfill_minute_kline()
-    await backfill_daily_kline_yahoo()
-    await backfill_volume_finmind()
-    await backfill_margin_finmind()
-    await backfill_foreign_future_taifex()
-    await backfill_pcr_taifex()
+    if _backfill_lock.locked():
+        return
+    async with _backfill_lock:
+        if is_after_close() and is_trading_day():
+            last = await asyncio.to_thread(db.get_latest_daily_date)
+            if last is None or last < now_tw().date():
+                await _run_backfill(job_daily_fetch)
+        await _run_backfill(backfill_minute_kline)
+        await _run_backfill(backfill_daily_kline_yahoo)
+        await _run_backfill(backfill_minute_volume)
+        await _run_backfill(backfill_volume_finmind)
+        await _run_backfill(backfill_margin_finmind)
+        await _run_backfill(backfill_foreign_future_taifex)
+        await _run_backfill(backfill_pcr_taifex)
 
 
 async def backfill_minute_kline() -> None:
-    """收盤後補抓近日分鐘 K 線（Yahoo），讓「分鐘」圖不致全空。"""
-    if not is_trading_day():
-        return
     bars = await yahoo_client.fetch_intraday_minute_kline("5d")
     if bars:
-        db.upsert_minute_kline(bars)
-        logger.info("minute_kline backfilled: %d rows", len(bars))
+        changed = await asyncio.to_thread(db.upsert_minute_kline, bars)
+        logger.info("minute K-line backfill: %d changed of %d", len(changed), len(bars))
+
+
+async def backfill_minute_volume() -> None:
+    today = now_tw().date()
+    end = today if is_after_close() else today - timedelta(days=1)
+    days = await asyncio.to_thread(db.get_dates_missing_minute_volume, end)
+    for day in days:
+        await _run_backfill(store_intraday_volume, day)
 
 
 async def backfill_daily_kline_yahoo() -> None:
@@ -263,14 +278,14 @@ async def backfill_daily_kline_yahoo() -> None:
 
     守衛：若 daily_kline 最早日期已早於一年前，代表歷史足夠，直接跳過。
     """
-    earliest = db.get_earliest_daily_date()
-    threshold = date.today() - timedelta(days=365)
+    earliest = await asyncio.to_thread(db.get_earliest_daily_date)
+    threshold = now_tw().date() - timedelta(days=365)
     if earliest is not None and earliest <= threshold:
         logger.info("daily kline history sufficient (earliest=%s), skip Yahoo", earliest)
         return
     bars = await yahoo_client.fetch_daily_kline_yahoo("5y")
     if bars:
-        db.upsert_daily_kline(bars)
+        await asyncio.to_thread(db.upsert_daily_kline, bars, replace_existing=False)
         logger.info("Yahoo daily kline backfilled: %d rows (earliest now %s)", len(bars), bars[0]["date"])
 
 
@@ -280,16 +295,18 @@ async def backfill_volume_finmind() -> None:
     守衛：若 daily_kline 的日期皆已有成交量，直接跳過（不呼叫 FinMind）。
     TAIEX 為單列/日，無 500 列截斷問題，可一次抓整段。
     """
-    missing = db.get_missing_volume_dates()
+    missing = await asyncio.to_thread(db.get_missing_volume_dates)
     if not missing:
         logger.info("volume history already complete, skip FinMind")
         return
     start, end = min(missing), max(missing)
     rows = await finmind_client.fetch_market_volume(start, end)
     if rows:
-        db.upsert_daily_volume(rows)
+        missing_set = set(missing)
+        missing_rows = [row for row in rows if row["date"] in missing_set]
+        await asyncio.to_thread(db.upsert_daily_volume, missing_rows, replace_existing=False)
         logger.info(
-            "FinMind volume backfilled: %d rows (%s ~ %s)", len(rows), start, end
+            "FinMind volume backfill candidates: %d rows (%s ~ %s)", len(missing_rows), start, end
         )
     else:
         logger.warning("FinMind volume backfill returned no rows for %s ~ %s", start, end)
@@ -301,7 +318,7 @@ async def backfill_margin_finmind() -> None:
     守衛：若 daily_kline 的日期皆已有融資融券，直接跳過（不呼叫 FinMind）。
     只抓「含有缺失日期」的區段，已完整的區段不重複請求。
     """
-    missing = db.get_missing_margin_dates(limit=10000)
+    missing = await asyncio.to_thread(db.get_missing_margin_dates, limit=10000)
     if not missing:
         logger.info("margin history already complete, skip FinMind")
         return
@@ -321,7 +338,7 @@ async def backfill_margin_finmind() -> None:
         if has_gap:
             rows = await finmind_client.fetch_market_margin(cur, seg_end)
             if rows:
-                db.upsert_daily_margin(rows)
+                await asyncio.to_thread(db.upsert_daily_margin, rows, fill_missing=True)
                 total += len(rows)
         cur = seg_end + timedelta(days=1)
     logger.info(
@@ -363,6 +380,7 @@ def start_scheduler() -> None:
         minute=settings.daily_fetch_minute,
         day_of_week="mon-fri",
         id="daily_fetch",
+        kwargs={"finalize_volume": True},
     )
     # 晚間重試：TWSE 日線/成交量盤後才陸續公布，13:35 常抓不到當日。
     # job_daily_fetch 為 INSERT OR REPLACE（冪等），多次執行安全。

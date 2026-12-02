@@ -34,10 +34,10 @@
 |------|------|------|
 | 日線 OHLC | TWSE OpenAPI `/indicesReport/MI_5MINS_HIST` | 收盤後 |
 | 日成交量 | TWSE OpenAPI `/exchangeReport/FMTQIK` | 收盤後 |
-| 融資融券 | TWSE OpenAPI `/exchangeReport/MI_MARGN`（全市場合計） | 收盤後 |
+| 融資融券 | TWSE 依日期查詢的 `/rwd/zh/marginTrading/MI_MARGN` 市場總計 | 收盤後 |
 | 買賣權 P/C 比 | TAIFEX `/cht/3/dlPcRatioDown` CSV（臺指選擇權 TXO，區間≤30日） | 收盤後 |
 | 盤中分鐘K指數 | Yahoo Finance v8 `^TWII` | 盤中每 30s |
-| 盤中分鐘量 | TWSE OpenAPI `/exchangeReport/MI_5MINS`（5秒累計差值） | 盤中每 10s |
+| 盤中分鐘量 | TWSE 依日期查詢的 `/rwd/zh/afterTrading/MI_5MINS` 累計量差值 | 盤中每 10s |
 
 ## 快速開始
 
@@ -82,6 +82,17 @@ docker compose -f docker-compose.dev.yml up --build
 - CA 事件（如 2026-10 eMudhra/emSign 中繼 CA 私鑰外洩）：更新 `requirements.txt` 中的
   `certifi` 版本號即可觸發 Docker layer 重建（一般 Redeploy 即可，不必清 cache）；
   build 時並先升級 pip 以修補其內建信任庫
+
+## 分鐘資料與部署驗證
+
+- 分 K 以 UTC 整分鐘儲存，圖表以台北時間顯示。既有非整分鐘記錄仍保存在 DuckDB，每分鐘優先讀取既有的整分鐘記錄。缺少整分鐘記錄時，讀取該分鐘最新的一筆。
+- 分鐘成交量使用證交所盤中統計的交易單位，日成交量維持股數。分鐘 API 的 `volume_available` 用於區分缺資料與確定為零。
+- 前端首次載入最近三個有分 K 的交易日，向左捲動時補歷史。既有 API 呼叫仍可使用 `date` 或省略範圍。需要分頁時可用 `days` 搭配 `end`。
+- `GET /api/status` 回傳各資料集最近入庫的日期或時間。正式環境可在交易時段用它監測分 K 資料是否停更。
+- 新版本啟動時會新增 `minute_volume` 表；既有分 K 及成交量原始記錄會保留。啟動及晚間排程各檢查近 14 天，單次最多嘗試回補五個缺分鐘成交量的交易日。
+- 部署前先備份 DuckDB，並在副本核對一個已收盤交易日的分鐘筆數、量及日線融資缺值。部署後透過 `/api/status` 觀察盤中與盤後的更新，並用相同範圍的公開查詢比對資料。
+
+後端回歸測試可在 `backend` 目錄執行 `python -m unittest discover -s tests -v`。
 
 ## 專案結構
 

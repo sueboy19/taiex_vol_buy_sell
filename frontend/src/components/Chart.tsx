@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { dispose, init } from "klinecharts";
+import { dispose, init, LoadDataType } from "klinecharts";
 import type { Chart, KLineData } from "klinecharts";
 
+import { fetchKline } from "../api/client";
+import { MINUTE_PAGE_DAYS } from "../hooks/useKlineData";
+import { marketDateKey } from "../lib/marketTime";
 import { setupChartExtensions } from "../lib/chartExtensions";
 import { loadOverlays, saveOverlays, StoredOverlay } from "../store/overlays";
 import type { DailyBar, MinuteBar, Period, RealtimeMessage } from "../types";
@@ -14,7 +17,8 @@ interface ChartProps {
   period: Period;
   bars: (DailyBar | MinuteBar)[];
   loading: boolean;
-  realtimeMessage: RealtimeMessage | null;
+  realtimeMessages: RealtimeMessage[];
+  reconnects: number;
   activeTool: string | null;
   onToolConsumed: () => void;
   clearSignal: number;
@@ -24,11 +28,17 @@ interface ChartProps {
 const CHART_ID = "taiex-chart";
 let uid = 0;
 
+function chartBar(bar: DailyBar | MinuteBar): KLineData {
+  const missingVolume = "volume_available" in bar && bar.volume_available === false;
+  return { ...bar, volume: missingVolume ? undefined : bar.volume ?? undefined };
+}
+
 export function Chart({
   period,
   bars,
   loading,
-  realtimeMessage,
+  realtimeMessages,
+  reconnects,
   activeTool,
   onToolConsumed,
   clearSignal,
@@ -37,7 +47,11 @@ export function Chart({
   const chartRef = useRef<Chart | null>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [containerH, setContainerH] = useState(0);
-  const barsRef = useRef<(DailyBar | MinuteBar)[]>([]);
+  const moreHistory = useRef(false);
+  const waitingForPrice = useRef(new Map<number, number>());
+  const duringLoad = useRef<RealtimeMessage[]>([]);
+  const duringReconnect = useRef<RealtimeMessage[] | null>(null);
+  const historyRequest = useRef<AbortController | null>(null);
   const overlaysRef = useRef<StoredOverlay[]>([]);
   const periodRef = useRef(period);
   periodRef.current = period;
@@ -108,6 +122,7 @@ export function Chart({
     const chart = init(CHART_ID);
     if (!chart) return;
     chartRef.current = chart;
+    chart.setTimezone("Asia/Taipei");
 
     chart.setStyles({
       candle: {
@@ -181,40 +196,144 @@ export function Chart({
     } as never);
   }, [redUp]);
 
-  useEffect(() => {
-    barsRef.current = bars;
-    chartRef.current?.applyNewData(bars as KLineData[]);
-  }, [bars]);
+  const mergeBars = useCallback((messages: RealtimeMessage[], snapshot: MinuteBar[] = []) => {
+    const chart = chartRef.current;
+    if (!chart || periodRef.current !== "minute") return;
+    const existing = chart.getDataList();
+    const tail = existing[existing.length - 1]?.timestamp ?? 0;
+    const oldest = existing[0]?.timestamp ?? 0;
+    const byTime = new Map(existing.map((bar) => [bar.timestamp, bar]));
+    const changed = new Set<number>();
 
-  useEffect(() => {
-    if (!realtimeMessage || !chartRef.current) return;
-    const current = barsRef.current;
-    if (current.length === 0) return;
-
-    if (realtimeMessage.type === "minute") {
-      const last = current[current.length - 1];
-      if (last.timestamp === realtimeMessage.timestamp) {
-        last.open = realtimeMessage.open!;
-        last.high = realtimeMessage.high!;
-        last.low = realtimeMessage.low!;
-        last.close = realtimeMessage.close!;
-      } else if (realtimeMessage.timestamp > last.timestamp) {
-        current.push({
-          timestamp: realtimeMessage.timestamp,
-          open: realtimeMessage.open!,
-          high: realtimeMessage.high!,
-          low: realtimeMessage.low!,
-          close: realtimeMessage.close!,
-          volume: last.volume ?? 0,
-        } as MinuteBar);
-      }
-      chartRef.current.updateData(current[current.length - 1] as KLineData);
-    } else if (realtimeMessage.type === "volume") {
-      const last = current[current.length - 1];
-      last.volume = realtimeMessage.volume!;
-      chartRef.current.updateData(last as KLineData);
+    for (const bar of snapshot) {
+      byTime.set(bar.timestamp, chartBar(bar));
+      waitingForPrice.current.delete(bar.timestamp);
+      changed.add(bar.timestamp);
     }
-  }, [realtimeMessage]);
+
+    for (const message of messages) {
+      for (const update of message.updates ?? [message]) {
+        const ts = update.timestamp;
+        if (!Number.isFinite(ts) || ts < oldest) continue;
+        const previous = byTime.get(ts);
+        if (message.type === "volume") {
+          if (update.volume === undefined) continue;
+          if (previous) {
+            if (previous.volume === update.volume) continue;
+            byTime.set(ts, { ...previous, volume: update.volume });
+            changed.add(ts);
+          } else {
+            waitingForPrice.current.set(ts, update.volume);
+          }
+          continue;
+        }
+        const { open, high, low, close } = update;
+        if (open === undefined || high === undefined || low === undefined || close === undefined) continue;
+        byTime.set(ts, {
+          timestamp: ts, open, high, low, close,
+          volume: waitingForPrice.current.get(ts) ?? update.volume ?? previous?.volume,
+        });
+        waitingForPrice.current.delete(ts);
+        changed.add(ts);
+      }
+    }
+    const oldestPending = (existing[existing.length - 1]?.timestamp ?? Date.now()) - 24 * 60 * 60 * 1000;
+    for (const ts of waitingForPrice.current.keys()) {
+      if (ts < oldestPending) waitingForPrice.current.delete(ts);
+    }
+
+    const updates = [...changed].sort((a, b) => a - b);
+    if (updates.length === 0) return;
+    if (updates.length > 1 || updates[0] < tail) {
+      const range = chart.getVisibleRange();
+      const anchor = range.to < existing.length ? existing[Math.max(0, range.to - 1)]?.timestamp : undefined;
+      const sorted = [...byTime.values()].sort((a, b) => a.timestamp - b.timestamp);
+      // A history request belongs to the pre-reset chart. Keep its result out of the new data.
+      historyRequest.current?.abort();
+      chart.applyNewData(sorted, moreHistory.current);
+      if (anchor !== undefined) chart.scrollToTimestamp(anchor);
+    } else {
+      chart.updateData(byTime.get(updates[0])!);
+    }
+  }, []);
+
+  useEffect(() => {
+    waitingForPrice.current.clear();
+    duringLoad.current = [];
+    duringReconnect.current = null;
+    return () => historyRequest.current?.abort();
+  }, [period]);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.overrideIndicator({ name: "VOL", shortName: period === "minute" ? "成交量（交易單位）" : "成交量（股）" }, "vol_pane");
+    chart.setLoadDataCallback(({ type, data, callback }) => {
+      if (type !== LoadDataType.Forward || period !== "minute" || !data || !moreHistory.current) {
+        callback([], false);
+        return;
+      }
+      const cutoff = Date.parse(marketDateKey(data.timestamp)) - 24 * 60 * 60 * 1000;
+      const controller = new AbortController();
+      historyRequest.current = controller;
+      fetchKline("minute", {
+        days: MINUTE_PAGE_DAYS,
+        end: new Date(cutoff).toISOString().slice(0, 10),
+        signal: controller.signal,
+      }).then(({ bars: earlier }) => {
+        if (controller.signal.aborted || periodRef.current !== period) return;
+        moreHistory.current = earlier.length > 0;
+        callback(earlier.map(chartBar), moreHistory.current);
+      }).catch(() => {
+        if (!controller.signal.aborted && periodRef.current === period) callback([], true);
+      }).finally(() => {
+        if (historyRequest.current === controller) historyRequest.current = null;
+      });
+    });
+  }, [period]);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    moreHistory.current = !loading && period === "minute" && bars.length > 0;
+    chart.applyNewData(bars.map(chartBar), moreHistory.current);
+    if (!loading && period === "minute") {
+      const buffered = duringLoad.current;
+      duringLoad.current = [];
+      mergeBars(buffered);
+    }
+  }, [bars, loading, mergeBars, period]);
+
+  useEffect(() => {
+    if (period !== "minute" || realtimeMessages.length === 0) return;
+    if (loading) {
+      duringLoad.current.push(...realtimeMessages);
+      return;
+    }
+    duringReconnect.current?.push(...realtimeMessages);
+    mergeBars(realtimeMessages);
+  }, [mergeBars, period, realtimeMessages, loading]);
+
+  useEffect(() => {
+    if (period !== "minute" || reconnects === 0) return;
+    const controller = new AbortController();
+    const current = chartRef.current?.getDataList() ?? [];
+    const last = current[current.length - 1];
+    const captured: RealtimeMessage[] = [];
+    duringReconnect.current = captured;
+    fetchKline("minute", {
+      start: last ? marketDateKey(last.timestamp) : undefined,
+      days: last ? undefined : MINUTE_PAGE_DAYS,
+      signal: controller.signal,
+    }).then(({ bars: recovered }) => {
+      if (!controller.signal.aborted) mergeBars(captured, recovered as MinuteBar[]);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) console.warn("Minute history refresh failed after reconnect", error);
+    }).finally(() => {
+      if (duringReconnect.current === captured) duringReconnect.current = null;
+    });
+    return () => controller.abort();
+  }, [mergeBars, period, reconnects]);
 
   useEffect(() => {
     const chart = chartRef.current;

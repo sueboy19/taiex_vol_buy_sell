@@ -14,7 +14,7 @@ export default function App(): JSX.Element {
   const [redUp, setRedUp] = useState(true);
 
   const { bars, loading, error } = useKlineData(period);
-  const { lastMessage, connected } = useRealtime(period === "minute");
+  const { messages, connected, reconnects } = useRealtime(period === "minute");
 
   const handleToolSelect = useCallback((toolId: string) => {
     setActiveTool((prev) => (prev === toolId ? null : toolId));
@@ -55,7 +55,8 @@ export default function App(): JSX.Element {
           period={period}
           bars={bars}
           loading={loading}
-          realtimeMessage={lastMessage}
+          realtimeMessages={messages}
+          reconnects={reconnects}
           activeTool={activeTool}
           onToolConsumed={handleToolConsumed}
           clearSignal={clearSignal}

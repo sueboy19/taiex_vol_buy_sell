@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     duckdb_path: str = "/data/taiex.duckdb"
 
     twse_openapi_base: str = "https://openapi.twse.com.tw/v1"
+    twse_report_base: str = "https://www.twse.com.tw/rwd/zh"
     twse_mis_base: str = "https://mis.twse.com.tw"
     yahoo_chart_base: str = "https://query1.finance.yahoo.com"
     finmind_base: str = "https://api.finmindtrade.com/api/v4/data"

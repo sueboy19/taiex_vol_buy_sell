@@ -113,7 +113,7 @@ export function Toolbar({
           color: wsConnected ? "#4ade80" : "#f87171",
         }}
       >
-        {wsConnected ? "● 盤中連線" : "● 離線"}
+        {wsConnected ? "● 即時連線" : "● 離線"}
       </span>
     </div>
   );

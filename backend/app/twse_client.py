@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from typing import Any
 
 from . import http_util
 from .config import settings
+from .market_time import market_timezone, now_tw
 
 logger = logging.getLogger(__name__)
 
@@ -17,10 +18,6 @@ _HEADERS = {
 
 async def _get_json(url: str, params: dict[str, str] | None = None) -> Any:
     return await http_util.throttled_get_json(url, params, headers=_HEADERS)
-
-
-def _today_str() -> str:
-    return datetime.now().strftime("%Y%m%d")
 
 
 def _parse_date(val: Any) -> date | None:
@@ -58,13 +55,15 @@ async def fetch_daily_kline(target_date: date | None = None) -> list[dict[str, A
     Endpoint: /indicesReport/MI_5MINS_HIST
     """
     url = f"{settings.twse_openapi_base}/indicesReport/MI_5MINS_HIST"
-    params = {"date": (target_date or date.today()).strftime("%Y%m%d")}
+    params = {"date": (target_date or now_tw().date()).strftime("%Y%m%d")}
     try:
         data = await _get_json(url, params)
     except Exception:
         logger.exception("fetch_daily_kline failed")
         return []
 
+    if not isinstance(data, list):
+        return []
     rows: list[dict[str, Any]] = []
     for item in data:
         try:
@@ -91,13 +90,15 @@ async def fetch_daily_volume(target_date: date | None = None) -> list[dict[str, 
     Endpoint: /exchangeReport/FMTQIK
     """
     url = f"{settings.twse_openapi_base}/exchangeReport/FMTQIK"
-    params = {"date": (target_date or date.today()).strftime("%Y%m%d")}
+    params = {"date": (target_date or now_tw().date()).strftime("%Y%m%d")}
     try:
         data = await _get_json(url, params)
     except Exception:
         logger.exception("fetch_daily_volume failed")
         return []
 
+    if not isinstance(data, list):
+        return []
     rows: list[dict[str, Any]] = []
     for item in data:
         try:
@@ -119,89 +120,68 @@ async def fetch_daily_volume(target_date: date | None = None) -> list[dict[str, 
     return rows
 
 
-def _safe_int(val: Any) -> int:
-    if val is None:
-        return 0
-    s = str(val).replace(",", "").replace("--", "0").strip()
-    try:
-        return int(float(s))
-    except ValueError:
-        return 0
-
-
 async def fetch_daily_margin(target_date: date | None = None) -> list[dict[str, Any]]:
-    """集中市場融資融券餘額（全市場所有個股合計）。
-
-    Endpoint: /exchangeReport/MI_MARGN
-    回傳逐筆個股資料，此函式加總為全市場合計。
-    """
-    url = f"{settings.twse_openapi_base}/exchangeReport/MI_MARGN"
-    params = {"date": (target_date or date.today()).strftime("%Y%m%d")}
+    """Read date-verified market totals, including the exchange's own adjustments."""
+    day = target_date or now_tw().date()
+    date_key = day.strftime("%Y%m%d")
+    url = f"{settings.twse_report_base}/marginTrading/MI_MARGN"
     try:
-        data = await _get_json(url, params)
+        report = await _get_json(url, {"date": date_key, "selectType": "ALL", "response": "json"})
     except Exception:
-        logger.exception("fetch_daily_margin failed")
+        logger.exception("TWSE margin report failed for %s", day)
+        return []
+    if not isinstance(report, dict) or report.get("stat") != "OK" or report.get("date") != date_key:
         return []
 
-    if not data:
+    columns = ("項目", "買進", "賣出", "今日餘額")
+    for table in report.get("tables") or []:
+        fields = table.get("fields") or []
+        if not all(column in fields for column in columns):
+            continue
+        kind, buy, sell, balance = (fields.index(column) for column in columns)
+        results: dict[str, Any] = {"date": day}
+        for row in table.get("data") or []:
+            try:
+                label = str(row[kind]).strip()
+                prefix = {"融資(交易單位)": "margin", "融券(交易單位)": "short"}.get(label)
+                if prefix is not None:
+                    amounts = [int(str(row[index]).replace(",", "")) for index in (buy, sell, balance)]
+                    results.update({f"{prefix}_{field}": value for field, value in
+                                    zip(("buy", "sell", "balance"), amounts)})
+            except (IndexError, TypeError, ValueError):
+                continue
+        if len(results) > 1:
+            return [results]
+    return []
+
+
+async def fetch_intraday_5min(day: date) -> list[tuple[datetime, int]]:
+    """Fetch the dated TWSE report and verify the response date before using it."""
+    url = f"{settings.twse_report_base}/afterTrading/MI_5MINS"
+    date_key = day.strftime("%Y%m%d")
+    try:
+        report = await _get_json(url, {"date": date_key, "response": "json"})
+    except Exception:
+        logger.exception("TWSE intraday volume failed for %s", day)
+        return []
+    if not isinstance(report, dict) or report.get("stat") != "OK" or report.get("date") != date_key:
         return []
 
-    d = target_date or date.today()
-
-    agg = {
-        "margin_balance": 0,
-        "margin_buy": 0,
-        "margin_sell": 0,
-        "short_balance": 0,
-        "short_buy": 0,
-        "short_sell": 0,
-    }
-    key_maps = {
-        "margin_balance": ["融資今日餘額", "MarginBalance"],
-        "margin_buy": ["融資買進", "MarginBuy"],
-        "margin_sell": ["融資賣出", "MarginSell"],
-        "short_balance": ["融券今日餘額", "ShortBalance"],
-        "short_buy": ["融券買進", "ShortBuy"],
-        "short_sell": ["融券賣出", "ShortSell"],
-    }
-    for item in data:
-        for field, keys in key_maps.items():
-            for k in keys:
-                if k in item:
-                    agg[field] += _safe_int(item[k])
-                    break
-
-    return [{"date": d, **agg}]
-
-
-async def fetch_intraday_5min() -> dict[str, Any] | None:
-    """每 5 秒委託成交統計（盤中即時累計量）。
-
-    Endpoint: /exchangeReport/MI_5MINS
-    回傳最後一筆的累計成交量/值與時間。
-    """
-    url = f"{settings.twse_openapi_base}/exchangeReport/MI_5MINS"
-    params = {"date": _today_str()}
+    fields = report.get("fields") or []
     try:
-        data = await _get_json(url, params)
-    except Exception:
-        logger.exception("fetch_intraday_5min failed")
-        return None
-
-    if not data:
-        return None
-
-    last = data[-1]
-    time_str = last.get("Time", last.get("時間", ""))
-    try:
-        hh, mm, ss = time_str.split(":")
-        now = datetime.now()
-        ts = now.replace(hour=int(hh), minute=int(mm), second=int(ss), microsecond=0)
-    except Exception:
-        ts = datetime.now()
-
-    return {
-        "ts": ts,
-        "acc_volume": _safe_int(last.get("AccTradeVolume", last.get("累積成交數量"))),
-        "acc_value": _safe_int(last.get("AccTradeValue", last.get("累積成交金額"))),
-    }
+        time_column = fields.index("時間")
+        volume_column = fields.index("累積成交數量")
+    except ValueError:
+        logger.warning("TWSE intraday volume report schema changed")
+        return []
+    samples = []
+    for row in report.get("data") or []:
+        try:
+            clock = time.fromisoformat(str(row[time_column]))
+            units = int(str(row[volume_column]).replace(",", ""))
+        except (IndexError, TypeError, ValueError):
+            continue
+        if units >= 0 and time(9) <= clock <= time(13, 30):
+            ts = datetime.combine(day, clock, market_timezone).astimezone(timezone.utc)
+            samples.append((ts.replace(tzinfo=None), units))
+    return samples

@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api", tags=["margin"])
 
 
 @router.get("/margin")
-async def get_margin(
+def get_margin(
     start: date | None = Query(None),
     end: date | None = Query(None),
 ):
