@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .margin_repair import FIELDS, read_baseline, update_margin_counts
 
 AUDIT_FILENAME = "margin-repair-2026-12-02.json"
+OPERATION = "margin-repair-2026-12-02"
 
 # Field order is defined by FIELDS in margin_repair.
 VERIFIED_ROWS = {
@@ -28,71 +30,97 @@ VERIFIED_ROWS = {
 }
 
 
-def save_originals(path: Path, records: list[dict]) -> None:
-    audit = {
-        "operation": "margin-repair-2026-12-02",
-        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
-        "records": records,
-    }
+class RepairCompletionError(RuntimeError):
+    """Data is correct, but the completion record could not be saved."""
+
+
+def save_audit(path: Path, audit: dict) -> None:
+    temporary = None
     try:
-        with path.open("x", encoding="utf-8") as output:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}-", delete=False,
+        ) as output:
+            temporary = Path(output.name)
             json.dump(audit, output, ensure_ascii=False, indent=2)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
-    except FileExistsError:
-        with path.open("r+", encoding="utf-8") as existing:
-            previous = json.load(existing)
-            if (
-                not isinstance(previous, dict)
-                or previous.get("operation") != audit["operation"]
-                or previous.get("records") != records
-            ):
-                raise ValueError(f"Existing audit record does not match this repair: {path}")
-            os.fsync(existing.fileno())
-
-    # On Linux, the new directory entry must also be durable before committing the repair.
-    if os.name == "posix":
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        os.replace(temporary, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def run_startup_repair(connection, audit_path: Path) -> int:
     """Verify all three dates, preserve originals, and commit the repair as a unit."""
+    originals = {day: dict(zip(FIELDS, values[0])) for day, values in VERIFIED_ROWS.items()}
+    targets = {day: dict(zip(FIELDS, values[1])) for day, values in VERIFIED_ROWS.items()}
+    records = [
+        {
+            "date": day.isoformat(),
+            "original_verified": originals[day],
+            "observed_before": originals[day],
+            "twse": targets[day],
+        }
+        for day in VERIFIED_ROWS
+    ]
+    records_already_correct = [dict(record, observed_before=record["twse"]) for record in records]
+    audit = None
+    try:
+        with audit_path.open(encoding="utf-8") as saved:
+            audit = json.load(saved)
+    except FileNotFoundError:
+        pass
+    else:
+        if (
+            not isinstance(audit, dict)
+            or audit.get("operation") != OPERATION
+            or audit.get("state", "prepared") not in ("prepared", "completed")
+            or audit.get("records") not in (records, records_already_correct)
+        ):
+            raise ValueError(f"Existing audit record does not match this repair: {audit_path}")
+        if audit.get("state") == "completed":
+            return 0
+
     first, last = min(VERIFIED_ROWS), max(VERIFIED_ROWS)
     connection.execute("BEGIN")
     try:
-        current = read_baseline(connection, first, last)
-        records = []
-        changes = []
-        targets = {}
-        for day, (original, corrected) in VERIFIED_ROWS.items():
-            before = dict(zip(FIELDS, original))
-            after = dict(zip(FIELDS, corrected))
-            actual = current.get(day)
-            if actual != before and actual != after:
-                raise ValueError(f"{day}: row is missing or differs from the verified original and target.")
-            targets[day] = after
-            records.append({
-                "date": day.isoformat(),
-                "original_verified": before,
-                "observed_before": actual,
-                "twse": after,
-            })
-            if actual == before:
-                changes.append((day, after))
-
-        if changes:
-            save_originals(audit_path, records)
-            update_margin_counts(connection, changes)
+        baseline = read_baseline(connection, first, last)
+        current = {day: baseline.get(day) for day in VERIFIED_ROWS}
+        already_correct = current == targets
+        if not already_correct and current != originals:
+            mismatched = ", ".join(str(day) for day, before in originals.items() if current[day] != before)
+            raise ValueError(f"Original values differ for {mismatched}; all three dates were left unchanged.")
+        if audit is None:
+            audit = {
+                "operation": OPERATION,
+                "state": "prepared",
+                "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
+                "records": records_already_correct if already_correct else records,
+            }
+        if not already_correct:
+            if audit["records"] != records:
+                raise ValueError("Saved original values do not match the three rows.")
+            # Preserve and sync the original values before changing the database.
+            save_audit(audit_path, audit)
+            update_margin_counts(connection, list(targets.items()))
             updated = read_baseline(connection, first, last)
             if any(updated.get(day) != target for day, target in targets.items()):
                 raise ValueError("Readback did not match all three TWSE rows.")
         connection.execute("COMMIT")
-        return len(changes)
     except BaseException:
         connection.execute("ROLLBACK")
         raise
+
+    audit.update(state="completed", completed_at_utc=datetime.now(timezone.utc).isoformat())
+    try:
+        save_audit(audit_path, audit)
+    except OSError as exc:
+        raise RepairCompletionError("The three rows match TWSE, but the completion record could not be saved.") from exc
+    return 0 if already_correct else len(targets)
