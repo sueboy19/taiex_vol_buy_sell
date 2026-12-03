@@ -12,7 +12,8 @@ from app import db
 from app import main as application
 from app.margin_repair import FIELDS, update_margin_counts
 from app.margin_repair_once import (
-    AUDIT_FILENAME, VERIFIED_ROWS, RepairCompletionError, run_startup_repair, save_audit,
+    AUDIT_FILENAME, HISTORICAL_AUDIT_FILENAME, HISTORICAL_VERIFIED_ROWS, VERIFIED_ROWS,
+    RepairCompletionError, run_startup_repair, save_audit,
 )
 
 
@@ -155,3 +156,38 @@ class StartupMarginRepairTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "Existing audit record does not match"):
                 run_startup_repair(connection, self.audit)
         self.assertEqual(self.rows(), before)
+
+    async def test_historical_startup_updates_eleven_and_preserves_three_day_audit(self):
+        historical_audit = self.database.with_name(HISTORICAL_AUDIT_FILENAME)
+        holiday = date(2026, 10, 23)
+        outside = (holiday, 1, 2, 3, 4, 5, 6, 7)
+        with duckdb.connect(str(self.database)) as connection:
+            self.assertEqual(run_startup_repair(connection, self.audit), 3)
+            connection.executemany(
+                f"INSERT OR REPLACE INTO daily_margin (date, {', '.join(FIELDS)}, margin_value)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(day, *original, 8) for day, (original, _) in HISTORICAL_VERIFIED_ROWS.items()] + [outside],
+            )
+        three_day_audit = self.audit.read_bytes()
+        before = self.rows()
+        with self.assertLogs(application.logger, level="INFO") as logs:
+            await self.start_application()
+        self.assertIn("Margin repair 2026-12-02: 0 rows updated", "\n".join(logs.output))
+        self.assertIn("Margin repair 2026-12-03 historical: 11 rows updated", "\n".join(logs.output))
+        after = self.rows()
+        self.assertEqual([(r[0], r[-1]) for r in after], [(r[0], r[-1]) for r in before])
+        self.assertEqual(after[0], outside)
+        self.assertEqual({new[0] for old, new in zip(before, after) if old != new}, set(HISTORICAL_VERIFIED_ROWS))
+        historical_record = historical_audit.read_bytes()
+        audit = json.loads(historical_record)
+        for row, (day, (old, new)) in zip(audit["records"], HISTORICAL_VERIFIED_ROWS.items()):
+            self.assertEqual(row["date"], day.isoformat())
+            self.assertEqual(row["observed_before"], dict(zip(FIELDS, old)))
+            self.assertEqual(row["twse"], dict(zip(FIELDS, new)))
+        self.assertEqual(audit["state"], "completed")
+        with self.assertLogs(application.logger, level="INFO") as logs:
+            await self.start_application()
+        self.assertIn("Margin repair 2026-12-03 historical: 0 rows updated", "\n".join(logs.output))
+        self.assertEqual(self.rows(), after)
+        self.assertEqual(self.audit.read_bytes(), three_day_audit)
+        self.assertEqual(historical_audit.read_bytes(), historical_record)

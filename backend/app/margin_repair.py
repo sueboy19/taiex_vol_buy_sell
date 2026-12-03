@@ -14,8 +14,9 @@ from typing import Any
 import duckdb
 
 from . import http_util, twse_client
+from .config import TWSE_MARGIN_FIELDS
 
-FIELDS = ("margin_buy", "margin_sell", "margin_balance", "short_buy", "short_sell", "short_balance")
+FIELDS = TWSE_MARGIN_FIELDS
 COLUMNS = ", ".join(FIELDS)
 
 

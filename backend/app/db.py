@@ -6,7 +6,7 @@ from typing import Any
 
 import duckdb
 
-from .config import settings
+from .config import TWSE_MARGIN_FIELDS, settings
 from .market_time import market_timezone
 
 SCHEMA_SQL = """
@@ -186,6 +186,25 @@ def upsert_daily_margin(rows: list[dict[str, Any]], *, fill_missing: bool = Fals
             [(row["date"], *(row.get(column) for column in columns)) for row in rows],
         )
     return len(rows)
+
+
+def reconcile_twse_margin(row: dict[str, Any]) -> bool:
+    columns = ", ".join(TWSE_MARGIN_FIELDS)
+    assignments = ", ".join(f"{field} = excluded.{field}" for field in TWSE_MARGIN_FIELDS)
+    differences = " OR ".join(
+        f"daily_margin.{field} IS DISTINCT FROM excluded.{field}" for field in TWSE_MARGIN_FIELDS
+    )
+    with _lock:
+        changed = get_conn().execute(
+            f"""
+            INSERT INTO daily_margin (date, {columns}) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date) DO UPDATE SET {assignments}
+            WHERE {differences}
+            RETURNING date
+            """,
+            [row["date"], *(row[field] for field in TWSE_MARGIN_FIELDS)],
+        ).fetchone()
+    return changed is not None
 
 
 def upsert_daily_foreign_future(rows: list[dict[str, Any]]) -> int:

@@ -9,7 +9,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import db, http_util
 from .config import settings
-from .margin_repair_once import AUDIT_FILENAME, RepairCompletionError, run_startup_repair
+from .margin_repair_once import (
+    AUDIT_FILENAME,
+    HISTORICAL_AUDIT_FILENAME,
+    HISTORICAL_VERIFIED_ROWS,
+    RepairCompletionError,
+    run_historical_startup_repair,
+    run_startup_repair,
+)
 from .routes import kline, margin, volume
 from .scheduler import start_scheduler, stop_scheduler
 from .ws.realtime import manager
@@ -21,20 +28,31 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def _try_margin_repair(label: str, audit_path: Path, repair) -> bool:
+    try:
+        changed = repair(db.get_conn(), audit_path)
+        logger.info("Margin repair %s: %d rows updated", label, changed)
+        return True
+    except RepairCompletionError:
+        logger.exception("Margin repair %s: data verified, completion record not saved", label)
+    except Exception:
+        logger.exception("Margin repair %s aborted", label)
+    return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
     logger.info("DuckDB initialized at %s", settings.duckdb_path)
+    blocked_margin_dates = frozenset(HISTORICAL_VERIFIED_ROWS)
     if settings.duckdb_path != ":memory:":
-        audit_path = Path(settings.duckdb_path).with_name(AUDIT_FILENAME)
-        try:
-            changed = run_startup_repair(db.get_conn(), audit_path)
-            logger.info("Margin repair 2026-12-02: %d rows updated", changed)
-        except RepairCompletionError:
-            logger.exception("Margin repair 2026-12-02: data verified, completion record not saved")
-        except Exception:
-            logger.exception("Margin repair 2026-12-02 aborted")
-    start_scheduler()
+        database = Path(settings.duckdb_path)
+        _try_margin_repair("2026-12-02", database.with_name(AUDIT_FILENAME), run_startup_repair)
+        if _try_margin_repair(
+            "2026-12-03 historical", database.with_name(HISTORICAL_AUDIT_FILENAME), run_historical_startup_repair,
+        ):
+            blocked_margin_dates = frozenset()
+    start_scheduler(blocked_margin_dates=blocked_margin_dates)
     try:
         yield
     finally:

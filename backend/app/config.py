@@ -1,6 +1,14 @@
 from __future__ import annotations
 
+from datetime import date
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+TWSE_MARGIN_LOOKBACK_TRADING_DAYS = 5
+TWSE_MARGIN_LOOKBACK_MAX_DAYS = 21
+TWSE_MARGIN_FIELDS = ("margin_buy", "margin_sell", "margin_balance", "short_buy", "short_sell", "short_balance")
+# Verified closures with existing historical rows reserved for separate review.
+TWSE_MARGIN_KNOWN_CLOSED_DATES = frozenset({date(2026, 10, 23), date(2026, 10, 26)})
 
 
 class Settings(BaseSettings):

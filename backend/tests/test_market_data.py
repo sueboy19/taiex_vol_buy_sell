@@ -7,6 +7,7 @@ import duckdb
 import httpx
 
 from app import aggregator, db, http_util, scheduler, twse_client, yahoo_client
+from app.config import TWSE_MARGIN_FIELDS
 from app.main import app
 from app.models import to_ms
 from app.ws.realtime import ConnectionManager
@@ -14,6 +15,8 @@ from app.ws.realtime import ConnectionManager
 
 DAY = date(2026, 12, 2)
 OPEN = datetime(2026, 12, 2, 1)
+AFTER_CLOSE = datetime(2026, 12, 2, 21, 30)
+COUNTS = dict(zip(TWSE_MARGIN_FIELDS, (7, 8, 9, 10, 11, 0)))
 
 
 def bar(ts, close=101):
@@ -89,6 +92,7 @@ class MarketDatabaseTests(unittest.IsolatedAsyncioTestCase):
             patch.object(scheduler, "_daily_prices", AsyncMock(side_effect=ValueError("invalid source data"))),
             patch.object(scheduler.twse_client, "fetch_daily_volume", daily_values),
             patch.object(scheduler.twse_client, "fetch_daily_margin", AsyncMock(return_value=[])),
+            patch.object(scheduler.twse_client, "recent_margin_trading_dates", AsyncMock(return_value=[])),
             patch.object(scheduler, "_daily_future", AsyncMock(return_value=[])),
             patch.object(scheduler, "_daily_pcr", AsyncMock(return_value=[])),
             self.assertLogs(scheduler.logger, level="WARNING"),
@@ -96,8 +100,123 @@ class MarketDatabaseTests(unittest.IsolatedAsyncioTestCase):
             await scheduler.job_daily_fetch()
         self.assertEqual(self.connection.execute("SELECT volume FROM daily_volume").fetchone(), (250,))
 
+    async def test_backfill_reconciles_margin_even_when_daily_kline_exists(self):
+        db.upsert_daily_kline([{"date": DAY, "open": 100, "high": 105, "low": 98, "close": 104}])
+        db.upsert_daily_margin([{"date": DAY, "margin_buy": 123, "margin_value": 456}])
+        full_daily = AsyncMock()
+        backfill_jobs = {
+            name: AsyncMock() for name in (
+                "backfill_minute_kline", "backfill_daily_kline_yahoo", "backfill_minute_volume",
+                "backfill_volume_finmind", "backfill_margin_finmind",
+                "backfill_foreign_future_taifex", "backfill_pcr_taifex",
+            )
+        }
+        with (
+            patch.object(scheduler, "now_tw", return_value=AFTER_CLOSE),
+            patch.object(scheduler, "is_market_open", return_value=False),
+            patch.object(scheduler, "is_after_close", return_value=True),
+            patch.object(scheduler, "is_trading_day", return_value=True),
+            patch.object(scheduler, "job_daily_fetch", full_daily),
+            patch.multiple(scheduler, **backfill_jobs),
+            patch.object(twse_client, "recent_margin_trading_dates", AsyncMock(return_value=[])),
+            patch.object(twse_client, "fetch_daily_margin", AsyncMock(return_value=[{"date": DAY, **COUNTS}])),
+        ):
+            await scheduler.job_backfill_check()
+        full_daily.assert_not_awaited()
+        row = db.fetchone_dict("SELECT * FROM daily_margin WHERE date = ?", [DAY])
+        self.assertEqual({field: row[field] for field in COUNTS}, COUNTS)
+        self.assertEqual(row["margin_value"], 456)
+
+    async def test_late_margin_report_is_retried_and_identical_row_is_not_updated(self):
+        daily_report = AsyncMock(side_effect=[[], [{"date": DAY, **COUNTS}], [{"date": DAY, **COUNTS}]])
+        with (
+            patch.object(twse_client, "recent_margin_trading_dates", AsyncMock(return_value=[])),
+            patch.object(twse_client, "fetch_daily_margin", daily_report),
+            self.assertLogs(scheduler.logger, level="INFO") as logged,
+        ):
+            await scheduler.reconcile_recent_twse_margin(DAY)
+            self.assertIsNone(db.fetchone_dict("SELECT * FROM daily_margin WHERE date = ?", [DAY]))
+            await scheduler.reconcile_recent_twse_margin(DAY)
+            await scheduler.reconcile_recent_twse_margin(DAY)
+        self.assertEqual(daily_report.await_count, 3)
+        self.assertEqual(sum("2026-12-02: updated" in line for line in logged.output), 1)
+        self.assertEqual(sum("2026-12-02: unchanged" in line for line in logged.output), 1)
+
+    async def test_pending_historical_dates_are_protected_from_both_margin_sources(self):
+        protected = DAY - timedelta(days=1)
+        db.upsert_daily_kline([{"date": protected, "open": 100, "high": 105, "low": 98, "close": 104}])
+        db.upsert_daily_margin([{"date": protected, "margin_buy": 99}])
+        fetch = AsyncMock(return_value=[])
+        finmind = AsyncMock()
+        with (
+            patch.object(scheduler, "_blocked_margin_dates", frozenset({protected})),
+            patch.object(twse_client, "recent_margin_trading_dates", AsyncMock(return_value=[protected])),
+            patch.object(twse_client, "fetch_daily_margin", fetch),
+            patch.object(scheduler.finmind_client, "fetch_market_margin", finmind),
+        ):
+            await scheduler.reconcile_recent_twse_margin(DAY)
+            await scheduler.backfill_margin_finmind()
+        fetch.assert_awaited_once_with(DAY)
+        finmind.assert_not_awaited()
+        row = db.fetchone_dict("SELECT margin_buy, margin_value FROM daily_margin WHERE date = ?", [protected])
+        self.assertEqual(row, {"margin_buy": 99, "margin_value": None})
+
 
 class MarketSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_margin_report_from_previous_day_is_rejected_and_logged(self):
+        response = {"stat": "OK", "date": "20261201", "tables": []}
+        with (
+            patch.object(twse_client, "_get_json", AsyncMock(return_value=response)),
+            self.assertLogs(twse_client.logger, level="WARNING") as logs,
+        ):
+            self.assertEqual(await twse_client.fetch_daily_margin(DAY), [])
+        self.assertIn("report date mismatch (20261201)", "\n".join(logs.output))
+
+    async def test_margin_report_missing_one_side_is_rejected(self):
+        response = {"stat": "OK", "date": "20261202", "tables": [{
+            "fields": ["項目", "買進", "賣出", "今日餘額"],
+            "data": [["融資(交易單位)", "1", "2", "3"]],
+        }]}
+        with (
+            patch.object(twse_client, "_get_json", AsyncMock(side_effect=[
+                response, {"stat": "OK", "date": "20261202", "tables": 1},
+            ])),
+            self.assertLogs(twse_client.logger, level="WARNING") as logs,
+        ):
+            self.assertEqual(await twse_client.fetch_daily_margin(DAY), [])
+            self.assertEqual(await twse_client.fetch_daily_margin(DAY), [])
+        self.assertEqual(sum("incomplete six-field report" in line for line in logs.output), 2)
+
+    async def test_margin_distinguishes_closure_unpublished_and_upstream_failure(self):
+        generic_no_data = {"stat": "很抱歉，沒有符合條件的資料"}
+        holiday = date(2026, 12, 25)
+        calendar = {
+            "date": "20260101", "stat": "ok",
+            "data": [["2026-12-25", "行憲紀念日", "依規定放假1日。"]],
+        }
+        with (
+            patch.object(twse_client, "_market_closures_by_year", {}),
+            patch.object(twse_client, "_calendar_retry_after", {}),
+            patch.object(twse_client, "_get_json", AsyncMock(side_effect=[
+                generic_no_data, calendar, generic_no_data, RuntimeError("TWSE offline"),
+            ])) as fetch,
+            self.assertLogs(twse_client.logger, level="INFO") as logs,
+        ):
+            self.assertEqual(await twse_client.fetch_daily_margin(holiday), [])
+            self.assertEqual(await twse_client.fetch_daily_margin(DAY), [])
+            self.assertEqual(await twse_client.fetch_daily_margin(DAY), [])
+            self.assertEqual(await twse_client.fetch_daily_margin(date(2026, 10, 23)), [])
+        self.assertEqual(fetch.await_count, 4)
+        for message in ("market closed", "report not published or unavailable", "upstream failure"):
+            self.assertIn(message, "\n".join(logs.output))
+
+    async def test_recent_margin_dates_are_bounded_and_use_the_exchange_calendar(self):
+        before = date(2026, 12, 29)
+        holiday = date(2026, 12, 25)
+        with patch.object(twse_client, "_get_calendar_closures", AsyncMock(return_value=frozenset({holiday}))):
+            days = await twse_client.recent_margin_trading_dates(before, 5)
+        self.assertEqual(days, [date(2026, 12, day) for day in (28, 24, 23, 22, 21)])
+
     async def test_dated_twse_volume_and_missing_minute(self):
         report = {
             "date": "20261202", "stat": "OK", "fields": ["累積成交數量", "時間"],

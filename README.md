@@ -110,7 +110,13 @@ python -m app.margin_repair --database /path/to/backup.duckdb --start 2026-11-30
 
 `--twse-reference` 可讀取可信的本機 TWSE 快照以重跑測試。格式為以 ISO 日期索引的 JSON 物件，每日包含 `margin_buy`、`margin_sell`、`margin_balance`、`short_buy`、`short_sell` 和 `short_balance` 六個整數欄位。
 
-後端內含一次性啟動修正，固定處理 2026-11-30、2026-12-01、2026-12-02。手動部署新版即可執行。它會核對三天的原值，並將原值與目標值寫到資料庫旁的 `margin-repair-2026-12-02.json`，再於同一筆交易中更新六個買進、賣出及餘額欄位。只要其中一天的原值不符，就取消整批。三天若已符合目標值，會記錄完成。完成後，保留該 JSON，後續重啟會跳過修正並回報更新 0 筆。
+在原本的 Coolify 正式應用程式手動 **Redeploy** 一次，後端會修正 2026-11-06、11-13、11-16 至 11-20、11-24 至 11-27 的 11 筆融資融券記錄。沿用原本的 `/data` 掛載。修正只會更新六個買進、賣出和餘額欄位。任一日原值不符會取消整批，並暫停例行排程對這 11 日的寫入。原本 11-30 至 12-02 的修正使用自己的完成紀錄。
+
+在後端 Runtime Logs 查找 `Margin repair 2026-12-03 historical: 11 rows updated`。若看到 `aborted`，先核對日誌中的衝突日期。完成後保留 `/data/margin-repair-2026-12-03-historical.json` 與原本的 `/data/margin-repair-2026-12-02.json`。新檔包含原值、證交所目標值及完成紀錄。重啟會跳過已完成的修正並回報更新 0 筆。
+
+用 `GET /api/margin?start=2026-11-06&end=2026-11-27` 查詢，逐日依新稽核檔的 `records[].twse` 核對六欄（交易單位）。11-30 至 12-02 可另查 `GET /api/margin?start=2026-11-30&end=2026-12-02`。
+
+例行盤後排程另外核對當日及證交所日曆選出的前 5 個交易日，每輪最多查 6 份融資融券報表。只有報表日期相符且六欄齊全、數值有差異時才寫入。既有融資市值由原有的 FinMind 流程處理。
 
 ## 專案結構
 

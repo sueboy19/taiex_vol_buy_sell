@@ -8,7 +8,12 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from . import aggregator, db, finmind_client, taifex_client, twse_client, yahoo_client
-from .config import settings
+from .config import (
+    TWSE_MARGIN_FIELDS,
+    TWSE_MARGIN_KNOWN_CLOSED_DATES,
+    TWSE_MARGIN_LOOKBACK_TRADING_DAYS,
+    settings,
+)
 from .market_time import is_after_close, is_market_open, is_trading_day, now_tw
 from .models import to_ms
 from .ws.realtime import manager
@@ -16,6 +21,8 @@ from .ws.realtime import manager
 logger = logging.getLogger(__name__)
 _scheduler: AsyncIOScheduler | None = None
 _tz = ZoneInfo(settings.tz_name)
+_margin_reconcile_lock = asyncio.Lock()
+_blocked_margin_dates: frozenset[date] = frozenset()
 
 INTRADAY_JOBS = ("intraday_index", "intraday_volume")
 
@@ -104,6 +111,28 @@ async def _store_daily_source(name, fetch, write, today: date) -> None:
         logger.exception("%s failed for %s", name, today)
 
 
+async def reconcile_recent_twse_margin(today: date) -> None:
+    if _margin_reconcile_lock.locked():
+        logger.info("TWSE margin reconciliation already running")
+        return
+    async with _margin_reconcile_lock:
+        recent = await twse_client.recent_margin_trading_dates(today, TWSE_MARGIN_LOOKBACK_TRADING_DAYS)
+        for day in (today, *recent):
+            if day in _blocked_margin_dates:
+                logger.info("TWSE margin %s skipped: historical repair not completed", day)
+                continue
+            rows = await twse_client.fetch_daily_margin(day)
+            if not rows:
+                continue
+            if len(rows) != 1 or rows[0].get("date") != day or any(
+                type(rows[0].get(field)) is not int or rows[0][field] < 0 for field in TWSE_MARGIN_FIELDS
+            ):
+                logger.warning("TWSE margin %s skipped: unexpected date or incomplete row", day)
+                continue
+            updated = await asyncio.to_thread(db.reconcile_twse_margin, rows[0])
+            logger.info("TWSE margin %s: %s", day, "updated" if updated else "unchanged")
+
+
 async def job_daily_fetch(*, finalize_volume: bool = False) -> None:
     """Run independent data sources even if one of them fails."""
     if not is_trading_day():
@@ -112,11 +141,11 @@ async def job_daily_fetch(*, finalize_volume: bool = False) -> None:
     sources = (
         ("daily K-line", _daily_prices, db.upsert_daily_kline),
         ("daily volume", twse_client.fetch_daily_volume, db.upsert_daily_volume),
-        ("daily margin", twse_client.fetch_daily_margin, db.upsert_daily_margin),
         ("foreign futures", _daily_future, db.upsert_daily_foreign_future),
         ("put/call ratio", _daily_pcr, db.upsert_daily_pcr),
     )
     jobs = [_store_daily_source(name, fetch, write, today) for name, fetch, write in sources]
+    jobs.append(_run_backfill(reconcile_recent_twse_margin, today))
     if finalize_volume:
         jobs.append(_run_backfill(store_intraday_volume, today, publish=True))
     await asyncio.gather(*jobs)
@@ -246,9 +275,12 @@ async def job_backfill_check() -> None:
         return
     async with _backfill_lock:
         if is_after_close() and is_trading_day():
+            today = now_tw().date()
             last = await asyncio.to_thread(db.get_latest_daily_date)
-            if last is None or last < now_tw().date():
+            if last is None or last < today:
                 await _run_backfill(job_daily_fetch)
+            else:
+                await _run_backfill(reconcile_recent_twse_margin, today)
         await _run_backfill(backfill_minute_kline)
         await _run_backfill(backfill_daily_kline_yahoo)
         await _run_backfill(backfill_minute_volume)
@@ -319,6 +351,8 @@ async def backfill_margin_finmind() -> None:
     只抓「含有缺失日期」的區段，已完整的區段不重複請求。
     """
     missing = await asyncio.to_thread(db.get_missing_margin_dates, limit=10000)
+    protected = _blocked_margin_dates | TWSE_MARGIN_KNOWN_CLOSED_DATES
+    missing = [day for day in missing if day not in protected]
     if not missing:
         logger.info("margin history already complete, skip FinMind")
         return
@@ -337,19 +371,21 @@ async def backfill_margin_finmind() -> None:
         )
         if has_gap:
             rows = await finmind_client.fetch_market_margin(cur, seg_end)
-            if rows:
-                await asyncio.to_thread(db.upsert_daily_margin, rows, fill_missing=True)
-                total += len(rows)
+            missing_rows = [row for row in rows if row["date"] in missing_set]
+            if missing_rows:
+                await asyncio.to_thread(db.upsert_daily_margin, missing_rows, fill_missing=True)
+                total += len(missing_rows)
         cur = seg_end + timedelta(days=1)
     logger.info(
         "FinMind margin backfill done: %d rows (%s ~ %s)", total, start_all, end_all
     )
 
 
-def start_scheduler() -> None:
-    global _scheduler
+def start_scheduler(*, blocked_margin_dates: frozenset[date] = frozenset()) -> None:
+    global _scheduler, _blocked_margin_dates
     if _scheduler is not None:
         return
+    _blocked_margin_dates = blocked_margin_dates
     _scheduler = AsyncIOScheduler(timezone=_tz)
 
     # 開盤加入 jobs
