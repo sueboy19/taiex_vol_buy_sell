@@ -71,6 +71,43 @@ class MarketDatabaseTests(unittest.IsolatedAsyncioTestCase):
         db.upsert_minute_volumes([{"ts": closing, "sample_ts": closing, "volume": 1}])
         self.assertEqual(db.get_dates_missing_minute_volume(DAY), [])
 
+    async def test_postclose_minute_volume_retries_until_the_final_sample(self):
+        closing = OPEN + timedelta(hours=4, minutes=30)
+        partial = [(OPEN, 0), (OPEN + timedelta(seconds=55), 25)]
+        report = AsyncMock(side_effect=[
+            [],
+            partial,
+            partial + [(closing - timedelta(seconds=5), 100), (closing, 100)],
+        ])
+        broadcast = AsyncMock()
+        with (
+            patch.object(scheduler, "now_tw", return_value=AFTER_CLOSE),
+            patch.object(twse_client, "fetch_intraday_5min", report),
+            patch.object(scheduler.manager, "broadcast", broadcast),
+        ):
+            for _ in range(2):
+                await scheduler.job_postclose_minute_volume()
+                self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM minute_volume").fetchone(), (0,))
+                broadcast.assert_not_awaited()
+            await scheduler.job_postclose_minute_volume()
+            await scheduler.job_postclose_minute_volume()
+        self.assertIsNone(db.get_latest_daily_date())
+        self.assertTrue(db.has_closing_minute_volume(DAY))
+        self.assertEqual(db.get_minute_volumes([OPEN, closing]), {OPEN: 25, closing: 0})
+        self.assertEqual(report.await_count, 3)
+        self.assertTrue(all(call.args == (DAY,) for call in report.await_args_list))
+        broadcast.assert_awaited_once()
+        self.assertEqual(broadcast.await_args.args[0]["volume"], 0)
+
+    async def test_minute_volume_backfill_checks_today_without_a_daily_bar(self):
+        with (
+            patch.object(scheduler, "now_tw", return_value=AFTER_CLOSE),
+            patch.object(scheduler, "finalize_minute_volume", AsyncMock()) as finalize,
+        ):
+            await scheduler.backfill_minute_volume()
+        self.assertIsNone(db.get_latest_daily_date())
+        finalize.assert_awaited_once_with(DAY, publish=True)
+
     async def test_historical_margin_only_uses_same_day_and_preserves_zero(self):
         old_day = DAY - timedelta(days=1)
         db.upsert_daily_kline([

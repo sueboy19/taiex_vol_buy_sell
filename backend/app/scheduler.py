@@ -22,9 +22,11 @@ logger = logging.getLogger(__name__)
 _scheduler: AsyncIOScheduler | None = None
 _tz = ZoneInfo(settings.tz_name)
 _margin_reconcile_lock = asyncio.Lock()
+_closing_volume_lock = asyncio.Lock()
 _blocked_margin_dates: frozenset[date] = frozenset()
 
 INTRADAY_JOBS = ("intraday_index", "intraday_volume")
+CLOSING_VOLUME_RETRY_TIMES = (time(13, 35), time(13, 45), time(14))
 
 
 def _parse_times(spec: str) -> list[time]:
@@ -61,11 +63,18 @@ async def job_intraday_index() -> None:
     await manager.broadcast({"type": "minute", **latest, "updates": updates})
 
 
-async def store_intraday_volume(day: date, *, publish: bool = False) -> None:
+async def store_intraday_volume(day: date, *, publish: bool = False, require_close: bool = False) -> None:
     samples = await twse_client.fetch_intraday_5min(day)
     session_start = db.market_day_start(day) + timedelta(hours=9)
     rows = aggregator.compute_minute_volumes(samples, session_start)
+    if require_close:
+        close = session_start + timedelta(hours=4, minutes=30)
+        if not rows or rows[-1]["sample_ts"] != close:
+            logger.info("TWSE closing minute volume %s pending: waiting for the 13:30 sample", day)
+            return
     changed = await asyncio.to_thread(db.upsert_minute_volumes, rows)
+    if require_close:
+        logger.info("TWSE closing minute volume %s: %d rows changed", day, len(changed))
     if publish and changed:
         updates = [
             {"timestamp": to_ms(row["ts"]), "volume": row["volume"]}
@@ -76,6 +85,18 @@ async def store_intraday_volume(day: date, *, publish: bool = False) -> None:
 
 async def job_intraday_volume() -> None:
     await store_intraday_volume(now_tw().date(), publish=True)
+
+
+async def finalize_minute_volume(day: date, *, publish: bool = False) -> None:
+    async with _closing_volume_lock:
+        if not await asyncio.to_thread(db.has_closing_minute_volume, day):
+            await store_intraday_volume(day, publish=publish, require_close=True)
+
+
+async def job_postclose_minute_volume() -> None:
+    now = now_tw()
+    if is_after_close(now) and is_trading_day(now):
+        await finalize_minute_volume(now.date(), publish=True)
 
 
 async def _daily_prices(today: date) -> list:
@@ -133,7 +154,7 @@ async def reconcile_recent_twse_margin(today: date) -> None:
             logger.info("TWSE margin %s: %s", day, "updated" if updated else "unchanged")
 
 
-async def job_daily_fetch(*, finalize_volume: bool = False) -> None:
+async def job_daily_fetch() -> None:
     """Run independent data sources even if one of them fails."""
     if not is_trading_day():
         return
@@ -146,8 +167,6 @@ async def job_daily_fetch(*, finalize_volume: bool = False) -> None:
     )
     jobs = [_store_daily_source(name, fetch, write, today) for name, fetch, write in sources]
     jobs.append(_run_backfill(reconcile_recent_twse_margin, today))
-    if finalize_volume:
-        jobs.append(_run_backfill(store_intraday_volume, today, publish=True))
     await asyncio.gather(*jobs)
 
 
@@ -298,11 +317,12 @@ async def backfill_minute_kline() -> None:
 
 
 async def backfill_minute_volume() -> None:
-    today = now_tw().date()
-    end = today if is_after_close() else today - timedelta(days=1)
-    days = await asyncio.to_thread(db.get_dates_missing_minute_volume, end)
+    now = now_tw()
+    if is_after_close(now) and is_trading_day(now):
+        await _run_backfill(finalize_minute_volume, now.date(), publish=True)
+    days = await asyncio.to_thread(db.get_dates_missing_minute_volume, now.date() - timedelta(days=1))
     for day in days:
-        await _run_backfill(store_intraday_volume, day)
+        await _run_backfill(finalize_minute_volume, day)
 
 
 async def backfill_daily_kline_yahoo() -> None:
@@ -416,7 +436,6 @@ def start_scheduler(*, blocked_margin_dates: frozenset[date] = frozenset()) -> N
         minute=settings.daily_fetch_minute,
         day_of_week="mon-fri",
         id="daily_fetch",
-        kwargs={"finalize_volume": True},
     )
     # 晚間重試：TWSE 日線/成交量盤後才陸續公布，13:35 常抓不到當日。
     # job_daily_fetch 為 INSERT OR REPLACE（冪等），多次執行安全。
@@ -428,6 +447,15 @@ def start_scheduler(*, blocked_margin_dates: frozenset[date] = frozenset()) -> N
             minute=hhmm.minute,
             day_of_week="mon-fri",
             id=f"daily_fetch_retry_{i}",
+        )
+    for hhmm in CLOSING_VOLUME_RETRY_TIMES:
+        _scheduler.add_job(
+            job_postclose_minute_volume,
+            "cron",
+            hour=hhmm.hour,
+            minute=hhmm.minute,
+            day_of_week="mon-fri",
+            id=f"postclose_minute_volume_{hhmm:%H%M}",
         )
     # 啟動時檢查當前狀態
     _scheduler.add_job(

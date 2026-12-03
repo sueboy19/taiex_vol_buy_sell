@@ -394,6 +394,11 @@ def get_minute_kline(
     )
 
 
+def has_closing_minute_volume(day: date) -> bool:
+    close = market_day_start(day) + timedelta(hours=13, minutes=30)
+    return fetchone_dict("SELECT ts FROM minute_volume WHERE ts = ? AND sample_ts = ?", [close, close]) is not None
+
+
 def get_dates_missing_minute_volume(end: date) -> list[date]:
     rows = fetchall_dict(
         """
@@ -402,6 +407,7 @@ def get_dates_missing_minute_volume(end: date) -> list[date]:
           AND NOT EXISTS (
               SELECT 1 FROM minute_volume v
               WHERE v.ts = timezone('UTC', timezone(?, CAST(k.date AS TIMESTAMP) + INTERVAL '13 hours 30 minutes'))
+                AND v.sample_ts = v.ts
           )
         ORDER BY k.date DESC LIMIT 5
         """,

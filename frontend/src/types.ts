@@ -32,6 +32,11 @@ export interface MinuteBar {
   volume_available?: boolean;
 }
 
+export interface LatestMinute {
+  timestamp: number;
+  volumeAvailable: boolean;
+}
+
 export interface KlineResponse {
   period: "day" | "minute";
   bars: DailyBar[] | MinuteBar[];

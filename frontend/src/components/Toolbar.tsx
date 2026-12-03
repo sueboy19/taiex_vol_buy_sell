@@ -107,14 +107,11 @@ export function Toolbar({
 
       <div style={{ flex: 1 }} />
 
-      <span
-        style={{
-          fontSize: 12,
-          color: wsConnected ? "#4ade80" : "#f87171",
-        }}
-      >
-        {wsConnected ? "● 即時連線" : "● 離線"}
-      </span>
+      {period === "minute" && (
+        <span style={{ fontSize: 12, color: wsConnected ? "#4ade80" : "#f87171" }}>
+          {wsConnected ? "● 推播已連線" : "● 推播未連線"}
+        </span>
+      )}
     </div>
   );
 }

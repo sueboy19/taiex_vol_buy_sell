@@ -7,7 +7,7 @@ import { MINUTE_PAGE_DAYS } from "../hooks/useKlineData";
 import { marketDateKey } from "../lib/marketTime";
 import { setupChartExtensions } from "../lib/chartExtensions";
 import { loadOverlays, saveOverlays, StoredOverlay } from "../store/overlays";
-import type { DailyBar, MinuteBar, Period, RealtimeMessage } from "../types";
+import type { DailyBar, LatestMinute, MinuteBar, Period, RealtimeMessage } from "../types";
 
 export interface ChartHandle {
   clearAll: () => void;
@@ -19,6 +19,7 @@ interface ChartProps {
   loading: boolean;
   realtimeMessages: RealtimeMessage[];
   reconnects: number;
+  onLatestMinute: (bar: LatestMinute | null) => void;
   activeTool: string | null;
   onToolConsumed: () => void;
   clearSignal: number;
@@ -39,6 +40,7 @@ export function Chart({
   loading,
   realtimeMessages,
   reconnects,
+  onLatestMinute,
   activeTool,
   onToolConsumed,
   clearSignal,
@@ -196,6 +198,10 @@ export function Chart({
     } as never);
   }, [redUp]);
 
+  const reportLatestMinute = useCallback((bar?: KLineData) => {
+    onLatestMinute(bar ? { timestamp: bar.timestamp, volumeAvailable: bar.volume != null } : null);
+  }, [onLatestMinute]);
+
   const mergeBars = useCallback((messages: RealtimeMessage[], snapshot: MinuteBar[] = []) => {
     const chart = chartRef.current;
     if (!chart || periodRef.current !== "minute") return;
@@ -255,7 +261,8 @@ export function Chart({
     } else {
       chart.updateData(byTime.get(updates[0])!);
     }
-  }, []);
+    reportLatestMinute(byTime.get(Math.max(tail, updates[updates.length - 1])));
+  }, [reportLatestMinute]);
 
   useEffect(() => {
     waitingForPrice.current.clear();
@@ -296,13 +303,15 @@ export function Chart({
     const chart = chartRef.current;
     if (!chart) return;
     moreHistory.current = !loading && period === "minute" && bars.length > 0;
-    chart.applyNewData(bars.map(chartBar), moreHistory.current);
+    const chartBars = bars.map(chartBar);
+    chart.applyNewData(chartBars, moreHistory.current);
+    reportLatestMinute(!loading && period === "minute" ? chartBars[chartBars.length - 1] : undefined);
     if (!loading && period === "minute") {
       const buffered = duringLoad.current;
       duringLoad.current = [];
       mergeBars(buffered);
     }
-  }, [bars, loading, mergeBars, period]);
+  }, [bars, loading, mergeBars, period, reportLatestMinute]);
 
   useEffect(() => {
     if (period !== "minute" || realtimeMessages.length === 0) return;
